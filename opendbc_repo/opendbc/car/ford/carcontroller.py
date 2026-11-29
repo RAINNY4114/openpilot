@@ -45,8 +45,6 @@ def apply_creep_compensation(accel: float, v_ego: float) -> float:
 
 
 _PARAM_DIR = "/data/ford_params"
-_SHADOW_LOG = "/data/media/0/path_angle_shadow.log"
-_SHADOW_LOG_MAX_BYTES = 2_000_000
 
 _DT_MDL = 0.05
 _VLT_T_EXTRA_MAX = 0.05
@@ -124,7 +122,6 @@ class FordPathAngleGate:
     self.c2 = 0.0
     self._k_last = 0.0
     self._n = 0
-    self._log_n = 0
 
     self.blend = 0.65
     self.vlt_extra_max = 0.05
@@ -388,29 +385,8 @@ class FordPathAngleGate:
     self.angle_rate_limited = bool(abs(self.c1 - c1_t) > 1e-9)
     self._k_last = kappa
 
-    self._maybe_log(v, kappa, lat_accel)
     return self.c1, self.c2
 
-  def _maybe_log(self, v, kappa, lat_accel):
-    self._log_n += 1
-    if (self._log_n % 5) != 0:
-      return
-    try:
-      try:
-        if os.path.getsize(_SHADOW_LOG) > _SHADOW_LOG_MAX_BYTES:
-          with open(_SHADOW_LOG, "w"):
-            pass
-      except OSError:
-        pass
-      with open(_SHADOW_LOG, "a") as f:
-        f.write("%.3f,%.6f,%.4f,%.5f,%.6f,%d,%d,%.6f,%.4f,%.4f,%d,%d,%d\n"
-                % (v, kappa, self.alpha, -self.c1, -self.c2,
-                   int(self.in_curve), self.mode,
-                   self.kappa_blend, self.blend_eff, self.vlt,
-                   int(self.dev_limited), int(self.angle_rate_limited),
-                   int(self.human_turn_active)))
-    except Exception:
-      pass
 
 class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterface):
   def __init__(self, dbc_names, CP, CP_SP):

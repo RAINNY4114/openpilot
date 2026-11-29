@@ -8,7 +8,6 @@ import time
 import numpy as np
 
 CONFIG_PATH = "/data/nav_speed.json"
-LOG_PATH = "/data/media/0/nav_speed.log"
 
 D_BACK_MARGIN = 5.0
 D_MIN = 1.0
@@ -108,7 +107,6 @@ class NavSpeedPlanner:
         self.dt = max(float(dt), 1e-3)
 
         self._shaped = 0.0
-        self._last_log_t = 0.0
         self._last_reason = "init"
 
         self.a_target = 0.0
@@ -182,7 +180,6 @@ class NavSpeedPlanner:
             self.should_stop = False
             self.v_cruise_cap = None
             self._last_reason = "observe_only" if enabled else "disabled"
-            self._log(now, v_ego, out_a, 0.0, out_cap, v_cap, d_cap, self._last_reason)
             self.should_stop = bool(out_stop)
             return 0.0, None
 
@@ -192,7 +189,6 @@ class NavSpeedPlanner:
             self.should_stop = False
             self.v_cruise_cap = None
             self._last_reason = "long_inactive"
-            self._log(now, v_ego, out_a, 0.0, out_cap, v_cap, d_cap, self._last_reason)
             return 0.0, None
 
         if v_ego < float(cfg.get("v_min_kmh", 10.0)) / 3.6:
@@ -201,7 +197,6 @@ class NavSpeedPlanner:
             self.should_stop = bool(out_stop)
             self.v_cruise_cap = None
             self._last_reason = "v_low"
-            self._log(now, v_ego, out_a, 0.0, out_cap, v_cap, d_cap, self._last_reason)
             return 0.0, None
 
         if reason in ("no_profile", "profile_stale", "profile_off", "profile_empty"):
@@ -230,7 +225,6 @@ class NavSpeedPlanner:
                 self._last_reason = "profile_hold"
             else:
                 self._last_reason = "limit_only" if self.a_target < -0.01 else reason
-            self._log(now, v_ego, target, self.a_target, out_cap, v_cap, d_cap, self._last_reason)
             return self.a_target, out_cap
 
         self._shaped = self._shape(out_a, cfg)
@@ -238,7 +232,6 @@ class NavSpeedPlanner:
         self.v_cruise_cap = out_cap
         self.should_stop = bool(out_stop)
         self._last_reason = "applied" if self.a_target < -0.01 else "idle"
-        self._log(now, v_ego, out_a, self.a_target, out_cap, v_cap, d_cap, self._last_reason)
         return self.a_target, self.v_cruise_cap
 
     def _shape(self, target, cfg):
@@ -344,36 +337,6 @@ class NavSpeedPlanner:
         except Exception:
             return None
 
-    def _log(self, now, v_ego, a_raw, a_out, v_cap_cruise, v_cap, d_cap, reason):
-        if not bool(self.cfg.get("log", True)):
-            return
-        if now - self._last_log_t < float(self.cfg.get("log_period_s", 1.0)):
-            return
-        self._last_log_t = now
-        try:
-            v_cap_s = "  inf" if not math.isfinite(v_cap) else f"{v_cap:5.1f}"
-            d_cap_s = "  inf" if not math.isfinite(d_cap) else f"{d_cap:5.1f}"
-            cap_s = "  --" if v_cap_cruise is None else f"{v_cap_cruise * 3.6:5.1f}"
-            src_s = self.limit_source
-            if src_s == "amap" and self.amap_limit_raw > 0.0:
-                src_s = f"amap raw={self.amap_limit_raw:.1f}"
-            line = (
-                f"{time.strftime('%H:%M:%S')} "
-                f"v={v_ego * 3.6:6.1f}kph "
-                f"vcap={v_cap_s} dcap={d_cap_s} "
-                f"lim={cap_s}kph({src_s}) "
-                f"a_raw={a_raw:6.2f} a_out={a_out:6.2f} why={reason}\n"
-            )
-            try:
-                if os.path.getsize(LOG_PATH) > 2_000_000:
-                    with open(LOG_PATH, "w") as f:
-                        f.write("")
-            except Exception:
-                pass
-            with open(LOG_PATH, "a") as f:
-                f.write(line)
-        except Exception:
-            pass
 
     def state(self):
         return {

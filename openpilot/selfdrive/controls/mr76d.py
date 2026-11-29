@@ -15,11 +15,9 @@ from openpilot.selfdrive.controls.lib.u_radar import Mr76Tracker
 OUT = "/dev/shm/mr76_targets.json"
 TMP = OUT + ".tmp"
 PARAM_DIR = "/data/ford_params"
-LOG_PATH = "/data/media/0/mr76d.log"
 MODULE = "openpilot.selfdrive.controls.mr76d"
 DAEMON = "mr76d"
 
-LOG_MAX_BYTES = 256 * 1024
 RSS_LIMIT_DEFAULT_MB = 180.0
 GC_INTERVAL_SEC = 5.0
 CHECK_INTERVAL_SEC = 5.0
@@ -40,17 +38,6 @@ def _rss_mb():
   except Exception:
     return 0.0
 
-def _log(msg):
-  try:
-    try:
-      if os.path.getsize(LOG_PATH) > LOG_MAX_BYTES:
-        os.replace(LOG_PATH, LOG_PATH + ".old")
-    except OSError:
-      pass
-    with open(LOG_PATH, "a") as f:
-      f.write(time.strftime("%m-%d %H:%M:%S ") + msg + "\n")
-  except Exception:
-    pass
 
 def _mark_stale(st):
   try:
@@ -71,7 +58,6 @@ def _self_reexec():
     os.closerange(3, 1024)
     os.execv(py, [py, "-c", code])
   except Exception as e:
-    _log(f"REEXEC FAIL {type(e).__name__}: {e}")
     os._exit(1)
 
 def main():
@@ -95,7 +81,6 @@ def main():
   tr = Mr76Tracker(lat_sign=lat_sign, trust_class=trust_class)
   sm = messaging.SubMaster(["can"])
   seen = {}
-  last_log = 0.0
   last_gc = time.monotonic()
   last_check = last_gc
   st = {"cls": {}, "dyn": {}}
@@ -129,7 +114,6 @@ def main():
       msg = f"{type(e).__name__}: {e}"
       if write_err[0] != msg:
         write_err[0] = msg
-        _log(f"WRITE FAIL {OUT} -> {msg}; 若属主不是 comma 请 sudo rm -f {OUT}")
     payload = None
 
     now = time.monotonic()
@@ -140,23 +124,10 @@ def main():
       last_check = now
       rss = _rss_mb()
       if rss > rss_limit_mb:
-        _log(f"RSS WATCHDOG {rss:.1f}MB > {rss_limit_mb:.1f}MB; "
-             f"frames={tr.object_frames} gc={gc.isenabled()} self-reexec")
         cloudlog.warning(f"mr76d rss watchdog {rss:.1f}MB, self-reexec")
         _mark_stale(st)
         _self_reexec()
 
-    if now - last_log >= 5.0:
-      last_log = now
-      if seen:
-        _log(f"rx={dict(seen)} objs={len(tg)} rss={_rss_mb():.1f}MB "
-             f"n_obj_hdr={tr.n_objects} status={tr.status_frames} "
-             f"obj_frames={tr.object_frames} rejected={tr.rejected} "
-             f"fresh={int(bool(st.get('fresh', False)))} "
-             f"cls={st.get('cls', {})} dyn={st.get('dyn', {})}")
-      else:
-        _log(f"no 0x60A/0x60B seen (src_filter={src_filter}) "
-             f"rss={_rss_mb():.1f}MB; 检查 MR76 接线与 Mr76CanSrc")
 
 if __name__ == "__main__":
   try:

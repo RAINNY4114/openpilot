@@ -38,7 +38,6 @@ RATE_LIMIT_PER_FRAME = 0.02
 EDGE_SAFETY = 0.30
 
 PARAM_DIRS = ("/data/ford_params", "/dev/shm/params", "/data/params/d")
-LOG_PATH = "/data/media/0/obstacle_avoid.log"
 CFG_REFRESH_SEC = 1.0
 
 AUX_PATH = "/dev/shm/mr76_targets.json"
@@ -66,12 +65,6 @@ def _read_num(key, default, cast=float):
   except (TypeError, ValueError):
     return default
 
-def _log(msg):
-  try:
-    with open(LOG_PATH, "a") as f:
-      f.write(time.strftime("%m-%d %H:%M:%S ") + msg + "\n")
-  except Exception:
-    pass
 
 def _aux_fresh(data):
   if "fresh" not in data:
@@ -90,7 +83,6 @@ class ObstacleAvoidPlanner:
   def __init__(self):
     self._cfg = {}
     self._cfg_ts = 0.0
-    self._log_ts = 0.0
     self._profile = None
     self._n = 0
     self._lidar_seen = {"left": False, "right": False}
@@ -395,14 +387,6 @@ class ObstacleAvoidPlanner:
     return profile
 
   def _emit(self, cfg):
-    now = time.monotonic()
-    if now - self._log_ts >= 1.0:
-      self._log_ts = now
-      d = self.diag
-      _log(f"[OA] why={d['why']} obs={d['n_obs']} aux={d['aux']} "
-           f"auxdead={int(d['aux_dead'])} lidar={d['lidar']} "
-           f"closest={d['closest']:.1f} shift={d['shift']:.2f} "
-           f"conflict={int(d['conflict'])} active={int(cfg['active'])}")
     if not cfg["active"]:
       return None
     if self._profile is None:

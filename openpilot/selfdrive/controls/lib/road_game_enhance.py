@@ -35,7 +35,6 @@ import numpy as np
 PARAM_DIRS = ("/data/ford_params", "/dev/shm/params", "/data/params/d")
 AUX_PATH = "/dev/shm/mr76_targets.json"
 AUX_STALE_SEC = 0.5
-LOG_PATH = "/data/media/0/road_game_enhance.log"
 
 def _read_num(key, default, cast=float):
   for d in PARAM_DIRS:
@@ -47,12 +46,6 @@ def _read_num(key, default, cast=float):
       continue
   return default
 
-def _log(msg):
-  try:
-    with open(LOG_PATH, "a") as f:
-      f.write(time.strftime("%m-%d %H:%M:%S ") + msg + "\n")
-  except Exception:
-    pass
 
 # --- constants (from cpv9, tuned conservative) ---
 OBS_MAX_LONG = 28.0       # cpv9 OBSTACLE_MAX_LONG_DIST
@@ -104,7 +97,6 @@ class RoadGameEnhance:
     self._profile = None
     self._n = 0
     self._last_oncoming_ts = 0.0
-    self._last_log_ts = 0.0
     self.diag = {
       "enabled": False, "active": False, "why": "init",
       "shrink": 0.0, "vru_shift": 0.0, "accel_cap": None,
@@ -369,17 +361,6 @@ class RoadGameEnhance:
       self.diag["shrink"] = shrink_total
       self.diag["vru_shift"] = vru_shift
       self.diag["accel_cap"] = accel_cap
-
-      # --- logging (1 Hz) ---
-      now = time.monotonic()
-      if now - self._last_log_ts >= 1.0:
-        self._last_log_ts = now
-        _lat = "na" if risk_lat is None else f"{risk_lat:.2f}"
-        _ttc = "na" if risk_ttc is None else f"{risk_ttc:.2f}"
-        _log(f"[RGE] en={int(self.diag['enabled'])} act={int(self.diag['active'])} "
-             f"n={len(obs)} shrink={shrink_total:.2f} vru={vru_shift:.2f} "
-             f"narrow={int(narrow)} oncoming={int(oncoming)} src={oncoming_src} "
-             f"risk={risk_reason} lat={_lat} ttc={_ttc} cap={accel_cap}")
 
       lat_out = self._profile.copy() if (cfg["shrink_on"] or cfg["vru_on"]) else None
       return lat_out, accel_cap

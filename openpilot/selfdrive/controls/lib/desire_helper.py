@@ -2,6 +2,22 @@ from openpilot.cereal import log, custom
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 import time
+import os
+# [AO_SWITCH_GATE_20261125]
+
+AO_SWITCH_PATHS = ("/data/ford_params/AutoOvertakeEnabled",
+                   "/dev/shm/params/AutoOvertakeEnabled",
+                   "/data/params/d/AutoOvertakeEnabled")
+
+def _ao_overtake_enabled():
+  """Lincoln 页 Auto overtake 开关。读取失败/缺失视为关闭。"""
+  for p in AO_SWITCH_PATHS:
+    try:
+      with open(p) as f:
+        return f.read().strip() not in ("", "0")
+    except OSError:
+      continue
+  return False
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeController, AutoLaneChangeMode
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController
 
@@ -84,7 +100,8 @@ class DesireHelper:
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
-             auto_lane_change_direction=None, auto_confirm_delay_sec=None):
+             auto_lane_change_direction=None, auto_confirm_delay_sec=None,
+             ao_overtake_enabled=None):
     raw_cs = carstate
     driver_blinker = bool(raw_cs.leftBlinker or raw_cs.rightBlinker)
     auto_dir = auto_lane_change_direction
@@ -172,6 +189,11 @@ class DesireHelper:
 
         auto_ready = (not self._auto_active) or \
                      (self._auto_confirm_timer >= confirm_delay and not raw_cs.brakePressed)
+        # [AO_SWITCH_GATE_20261125] 仅自动注入路径由 Lincoln Auto overtake 开关决定；
+        # 手动拨杆(nudge)路径不读该开关，行为保持不变。
+        if self._auto_active:
+          _ao_en = _ao_overtake_enabled() if ao_overtake_enabled is None else bool(ao_overtake_enabled)
+          self.alc.auto_lane_change_allowed = _ao_en and auto_ready
         if not one_blinker or below_lane_change_speed:
           self.lane_change_state = LaneChangeState.off
           self.lane_change_direction = LaneChangeDirection.none

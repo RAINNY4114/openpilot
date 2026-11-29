@@ -80,9 +80,6 @@ AO_JUNCTION_CONFIRM_SEC = 0.60
 
 AO_JUNCTION_MIN_SAMPLES = 6
 
-AO_CONF_LOG_PATH = "/data/media/0/ao_conf.log"
-AO_CONF_LOG_MAX_BYTES = 2_000_000
-AO_CONF_LOG_PERIOD_SEC = 0.5
 
 PASSED_LEAD_DIST = 35.0
 
@@ -256,7 +253,6 @@ class AutoOvertakeHelper:
         self._junction_samples = 0
         self._last_junction_ban = False
 
-        self._conf_log_t = -1e9
 
         self._left_veto_until = 0.0
         self._right_veto_until = 0.0
@@ -2501,17 +2497,6 @@ class AutoOvertakeHelper:
 
         self._last_lc_state = lc_state
 
-        self._write_conf_log(
-            now,
-
-            lane_prob_L=left_lane_prob,
-            lane_prob_R=right_lane_prob,
-
-            junction_dist=junction_dist,
-
-            speed_mps=v_ego,
-        )
-
         return request
 
     def get_state(self):
@@ -2665,130 +2650,3 @@ class AutoOvertakeHelper:
 
         return None
 
-    def _write_conf_log(
-        self,
-        now,
-        *,
-        lane_prob_L,
-        lane_prob_R,
-        junction_dist=None,
-        speed_mps=None,
-        mode=None,
-    ):
-
-        if (
-            now
-            - self._conf_log_t
-        ) < AO_CONF_LOG_PERIOD_SEC:
-
-            return
-
-        self._conf_log_t = now
-
-        try:
-
-            try:
-
-                if os.path.getsize(
-                    AO_CONF_LOG_PATH
-                ) > AO_CONF_LOG_MAX_BYTES:
-
-                    os.replace(
-                        AO_CONF_LOG_PATH,
-                        AO_CONF_LOG_PATH
-                        + ".1",
-                    )
-
-            except OSError:
-
-                pass
-
-            record = {
-                "t":
-                    round(
-                        now,
-                        3,
-                    ),
-
-                "lpL":
-                    _safe_float(
-                        lane_prob_L
-                    ),
-
-                "lpR":
-                    _safe_float(
-                        lane_prob_R
-                    ),
-
-                "jd":
-                    _safe_float(
-                        junction_dist
-                    ),
-
-                "v":
-                    round(
-                        float(speed_mps),
-                        2,
-                    )
-                    if _safe_float(
-                        speed_mps
-                    )
-                    is not None
-                    else
-                    None,
-
-                "mode":
-                    mode
-                    if mode is not None
-                    else
-                    self._mode,
-
-                "confL":
-                    self._lane_conf_ok("left"),
-
-                "confR":
-                    self._lane_conf_ok("right"),
-
-                "thr":
-                    round(
-                        self._lane_conf_threshold(
-                            self._lane_prob_min_current
-                        ),
-                        3,
-                    ),
-
-                "wit":
-                    round(
-                        float(
-                            self._lane_conf_witness
-                        ),
-                        3,
-                    ),
-
-                "jban":
-                    self._last_junction_ban,
-
-                "jsrc":
-                    self._junction_source,
-
-                "jns":
-                    self._junction_samples,
-            }
-
-            with open(
-                AO_CONF_LOG_PATH,
-                "a",
-                encoding="utf-8",
-            ) as fp:
-
-                fp.write(
-                    json.dumps(
-                        record,
-                        ensure_ascii=False,
-                    )
-                    + "\n"
-                )
-
-        except Exception:
-
-            pass

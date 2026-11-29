@@ -17,9 +17,6 @@ LaneChangeDirection = log.LaneChangeDirection
 
 PARAM_DIRS = ("/data/ford_params", "/dev/shm/params", "/data/params/d")
 
-AO_LOG_PATH = "/data/media/0/auto_overtake.log"
-AA_LOG_PATH = "/data/media/0/auto_avoidance.log"
-LOG_MAX_BYTES = 5_000_000
 
 SIDE_LEAD_DANGER_DIST = 5.0
 # A side blind-spot target is dangerous when close, OR at moderate range but
@@ -245,27 +242,7 @@ class _RadarObstacleEvidence:
       return None
     return candidates[0]
 
-class _ThrottledLog:
-  def __init__(self, path, period=1.0):
-    self.path = path
-    self.period = period
-    self._t = -1e9
 
-  def write(self, text):
-    now = time.monotonic()
-    if now - self._t < self.period:
-      return
-    self._t = now
-    try:
-      if os.path.exists(self.path) and os.path.getsize(self.path) > LOG_MAX_BYTES:
-        os.replace(self.path, self.path + ".1")
-      with open(self.path, "a") as f:
-        f.write(text + "\n")
-    except Exception:
-      pass
-
-def _fmt(fields):
-  return time.strftime("%H:%M:%S") + " " + " ".join(f"{k}={v}" for k, v in fields.items())
 
 class NaviBits(NamedTuple):
   left_lidar_obstacle: bool
@@ -323,8 +300,6 @@ class AoAaBridge:
     self.aa = AutoAvoidanceHelper()
     self.aa_radar = _RadarObstacleEvidence()
     self.lidar = LidarLatch()
-    self.ao_log = _ThrottledLog(AO_LOG_PATH)
-    self.aa_log = _ThrottledLog(AA_LOG_PATH)
     self._ao_cfg, self._aa_cfg = read_cfg()
     self._cfg_n = 0
     self._brake_pub = -1.0
@@ -393,7 +368,8 @@ class AoAaBridge:
     aa_dir, brake = self._update_aa(sm, dh, v_ego, aa_cfg, left_ok, right_ok, is_rhd, bits,
                                     lidar_avail_l, lidar_avail_r, lidar_valid_l, lidar_valid_r,
                                     lidar_age_l, lidar_age_r, lidar_free_l, lidar_free_r,
-                                    mr76_gain_fresh, mr76_gain_lane)
+                                    mr76_gain_fresh, mr76_gain_lane,
+                                    mr76_fresh, mr76_lane, mr76_age)
 
     direction = aa_dir if aa_dir != LaneChangeDirection.none else ao_dir
 
@@ -411,17 +387,12 @@ class AoAaBridge:
                  l_avail, r_avail, l_valid, r_valid, l_age, r_age, l_obs, r_obs,
                  l_free, r_free,
                  mr76_fresh, mr76_lane, mr76_gain_fresh, mr76_gain_lane, mr76_age):
-    fields = {"en": int(bool(cfg["enabled"]))}
     if not cfg["enabled"]:
       self.ao.reset()
-      fields["why"] = "disabled"
-      self.ao_log.write(_fmt(fields))
       return LaneChangeDirection.none
 
     if not sm.seen.get("radarState", False):
       self.ao.reset()
-      fields["why"] = "no_radarstate"
-      self.ao_log.write(_fmt(fields))
       return LaneChangeDirection.none
 
     try:
@@ -498,55 +469,29 @@ class AoAaBridge:
         right_lidar_obstacle=r_obs,
         left_lidar_free=l_free,
         right_lidar_free=r_free,
-        # AA-style contract (2026-11-18): side clearance is gated by lidar + BSM.
-        # MR76 is excluded from the hard gate (kept only as rear-traffic reference via
-        # rear_zone), so an MR76 obstacle/stale reading cannot veto an otherwise
-        # safe overtake. Lidar must be fresh+free; BSM must be available+clear.
-        require_aux_sensors_mr76=False,
-        require_aux_sensors_lidar=True,
+        # [GATE_DATA_20261125] side/rear clearance: each sensor gates ONLY when it has live data.
+        # MR76 (decoded by mr76d from 0x60a/0x60b) hard-vetoes when fresh;
+        # no data -> ignored (never blocks). Lidar comes from carrot amapNavi;
+        # BSM includes OEM leadLeft/leadRight via effective_bsm().
+        require_aux_sensors_mr76=bool(mr76_fresh),
+        require_aux_sensors_lidar=bool(bits.seen),
       )
 
       st = self.ao.get_state()
-      fields.update({
-        "v": round(v_ego * 3.6, 1), "vc": round(v_cruise * 3.6, 1),
-        "lp": int(bool(lead.present)), "d": round(float(lead.dRel), 1), "vl": round(v_lead, 1),
-        "lok": int(left_ok), "rok": int(right_ok),
-        "lbsm": int(bool(cs.leftBlindspot)), "rbsm": int(bool(cs.rightBlindspot)),
-        "lp0": round(lp_left, 2), "lp3": round(lp_right, 2),
-        "ao": int(ao_dir), "mode": st["mode"], "why": st["last_reason"],
-        "dh": int(dh.lane_change_state), "dhd": int(dh.lane_change_direction),
-        "cf": int(bool(st.get("lane_conf_L"))) * 2 + int(bool(st.get("lane_conf_R"))),
-        "jb": int(bool(st.get("junction_ban"))),
-        "llid": int(bool(self.lidar.left)) * 2 + int(bits.left_lidar_obstacle),
-        "rlid": int(bool(self.lidar.right)) * 2 + int(bits.right_lidar_obstacle),
-        "gf": int(bool(cfg["require_lane_gain"])),
-        "gL": int(bool(st.get("gain_ok_L"))), "gR": int(bool(st.get("gain_ok_R"))),
-        "gr": str(st.get("last_gain_reason") or "-"),
-        "mrf": int(mr76_fresh), "mrl": int(mr76_lane),
-        "mra": round(mr76_age, 3) if mr76_age is not None else -1,
-        "nvs": int(bool(bits.seen)),
-        "mgf": int(mr76_gain_fresh), "mgl": int(mr76_gain_lane),
-        "nl": int(bits.left_lane) * 2 + int(bits.right_lane),
-      })
-      self.ao_log.write(_fmt(fields))
       return ao_dir
 
     except Exception:
       cloudlog.exception("auto overtake update failed")
       self.ao.reset()
-      fields["why"] = "exception"
-      self.ao_log.write(_fmt(fields))
       return LaneChangeDirection.none
 
   def _update_aa(self, sm, dh, v_ego, cfg, left_ok, right_ok, is_rhd, bits,
                  l_avail, r_avail, l_valid, r_valid, l_age, r_age, l_free, r_free,
-                 mr76_gain_fresh, mr76_gain_lane):
-    fields = {"en": int(bool(cfg["enabled"]))}
+                 mr76_gain_fresh, mr76_gain_lane,
+                 mr76_fresh, mr76_lane, mr76_age):
     if not cfg["enabled"]:
       self.aa.reset()
       self._clear_obs()
-      fields["why"] = "disabled"
-      self.aa_log.write(_fmt(fields))
       return LaneChangeDirection.none, 0.0
 
     try:
@@ -637,22 +582,21 @@ class AoAaBridge:
         right_lidar_valid=r_valid,
         left_lidar_age=l_age,
         right_lidar_age=r_age,
-        # AA uses lidar as the ONLY side/rear clearance source. Split the aux
-        # switches so lidar is mandatory while MR76 is explicitly excluded.
-        # With require_aux_sensors_lidar=True, any stale/blocked/missing lidar
-        # side makes _escape_lane_safe() return False -> no steer -> brake.
-        rear_sensing_present=False,
-        mr76_left_available=False,
-        mr76_right_available=False,
-        mr76_left_valid=None,
-        mr76_right_valid=None,
-        mr76_left_age=None,
-        mr76_right_age=None,
+        # [GATE_DATA_20261125] AA side/rear clearance: MR76 + lidar + BSM each gate when live.
+        # MR76 obstacle/stale vetoes; no MR76 data -> ignored. Lidar (carrot
+        # amapNavi) vetoes only when present; absent -> ignored.
+        rear_sensing_present=bool(mr76_fresh),
+        mr76_left_available=(True if mr76_fresh else None),
+        mr76_right_available=(True if mr76_fresh else None),
+        mr76_left_valid=(True if mr76_fresh else None),
+        mr76_right_valid=(True if mr76_fresh else None),
+        mr76_left_age=(mr76_age if mr76_fresh else None),
+        mr76_right_age=(mr76_age if mr76_fresh else None),
         require_aux_sensors=False,
-        require_aux_sensors_mr76=False,
-        require_aux_sensors_lidar=True,
-        mr76_left_obstacle=None,
-        mr76_right_obstacle=None,
+        require_aux_sensors_mr76=bool(mr76_fresh),
+        require_aux_sensors_lidar=bool(bits.seen),
+        mr76_left_obstacle=(bool((mr76_lane // 10) % 10) if mr76_fresh else None),
+        mr76_right_obstacle=(bool(mr76_lane % 10) if mr76_fresh else None),
         avoid_stable_mode=str(cfg["stable_mode"]),
         avoid_stable_ratio=float(cfg["stable_ratio"]),
         avoid_stable_window_sec=float(cfg["stable_window_sec"]),
@@ -693,34 +637,6 @@ class AoAaBridge:
         self._aa_candidate_since = 0.0
         aa_dir = LaneChangeDirection.none
 
-      fields.update({
-        "dir": int(aa_dir), "mode": st["mode"], "why": st["last_reason"],
-        "risk": int(st["risk_level"]),
-        "od": round(obs_d, 1) if obs_d is not None else -1,
-        "ovr": round(obs_vr, 1) if obs_vr is not None else 0,
-        "v": round(v_ego * 3.6, 1),
-        "sm": str(cfg["stable_mode"]),
-        "oh": round(float(cfg.get("obs_hold_sec", 0.0)), 2),
-        "rev": int(radar_evidence is not None),
-        "lc": int(bool(lane_conf)),
-        "brk": round(float(brake), 3),
-        "bmax": round(float(cfg.get("brake_max", 0.0)), 2),
-        "egate": int(bool(st.get("emergency_active", False))),
-        "astb": round(now - self._aa_candidate_since, 2) if self._aa_candidate != LaneChangeDirection.none else 0.0,
-        "raux": 0,  # retired for AA: MR76 no longer gates steering
-        "llid": int(bool(self.lidar.left)) * 2 + int(bits.left_lidar_obstacle),
-        "rlid": int(bool(self.lidar.right)) * 2 + int(bits.right_lidar_obstacle),
-        "lgate": 1,  # side/rear gate = lidar clearance + blind-spot (BSM) detection
-        "lfr": int(bool(l_free)) if l_free is not None else -1,
-        "rfr": int(bool(r_free)) if r_free is not None else -1,
-        # BSM (OEM + side radar) and lidar are checked TOGETHER per side:
-        # a side is clear only if lidar says free AND blind-spot is not occupied.
-        "lbsm": int(bool(cs_left_bsm_effective)),
-        "rbsm": int(bool(cs_right_bsm_effective)),
-        "lclr": int(bool(l_free) and not cs_left_bsm_effective) if l_free is not None else 0,
-        "rclr": int(bool(r_free) and not cs_right_bsm_effective) if r_free is not None else 0,
-      })
-      self.aa_log.write(_fmt(fields))
 
       brake = 0.0 if brake != brake else max(0.0, float(brake))
       self._publish_brake(brake)
@@ -730,8 +646,6 @@ class AoAaBridge:
       cloudlog.exception("auto avoidance update failed")
       self.aa.reset()
       self._clear_obs()
-      fields["why"] = "exception"
-      self.aa_log.write(_fmt(fields))
       self._publish_brake(0.0)
       return LaneChangeDirection.none, 0.0
 

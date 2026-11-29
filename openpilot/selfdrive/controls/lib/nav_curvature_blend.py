@@ -8,7 +8,6 @@ import time
 import numpy as np
 
 CONFIG_PATH = "/data/nav_lat_blend.json"
-LOG_PATH = "/data/media/0/nav_lat_blend.log"
 
 R_MIN_ANY = 150.0
 
@@ -82,7 +81,6 @@ class NavCurvatureBlend:
         self.dt = max(float(dt), 1e-3)
 
         self._delta = 0.0
-        self._last_log_t = 0.0
         self._last_reason = "init"
         self.last_delta = 0.0
         self.last_nav_curvature = 0.0
@@ -152,7 +150,6 @@ class NavCurvatureBlend:
             self._delta -= math.copysign(min(rel, abs(self._delta)), self._delta) if self._delta != 0.0 else 0.0
             self.last_delta = self._delta
             self._last_reason = reason
-            self._log(now, v_ego, model_curvature, k_nav, 0.0, self._delta, reason)
             return model_curvature + self._delta
 
         w = _clip(float(cfg.get("weight", 0.25)), 0.0, float(cfg.get("weight_max", 0.25)))
@@ -165,38 +162,12 @@ class NavCurvatureBlend:
 
         self.last_delta = self._delta
         self._last_reason = "applied" if abs(self._delta) > 1e-6 else "idle"
-        self._log(now, v_ego, model_curvature, k_nav, target, self._delta, self._last_reason)
         return model_curvature + self._delta
 
     def reset(self):
         self._delta = 0.0
         self.last_delta = 0.0
 
-    def _log(self, now, v_ego, k_model, k_nav, target, delta, reason):
-        if not bool(self.cfg.get("log", True)):
-            return
-        if now - self._last_log_t < float(self.cfg.get("log_period_s", 1.0)):
-            return
-        self._last_log_t = now
-        try:
-            k_nav_s = "   --" if k_nav is None else f"{k_nav * 1e3:6.2f}"
-            line = (
-                f"{time.strftime('%H:%M:%S')} "
-                f"v={v_ego * 3.6:6.1f}kph "
-                f"k_model={k_model * 1e3:7.2f} k_nav={k_nav_s} "
-                f"tgt={target * 1e3:6.2f} out={delta * 1e3:6.2f} "
-                f"(1e-3 1/m) why={reason}\n"
-            )
-            try:
-                if os.path.getsize(LOG_PATH) > 2_000_000:
-                    with open(LOG_PATH, "w") as f:
-                        f.write("")
-            except Exception:
-                pass
-            with open(LOG_PATH, "a") as f:
-                f.write(line)
-        except Exception:
-            pass
 
     def state(self):
         return {
