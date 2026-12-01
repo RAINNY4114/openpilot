@@ -16,6 +16,9 @@ Target = confidence blend of (model's own predicted path) and (geometric lane
 center).  Good lane lines -> full centering; missing/poor lines -> falls back
 to the model's own path (NOT zero), so the user offset bias still applies.
 
+With full_mode off, the lane-line blend is forced to zero so only the user
+offset bias remains (matches BluePilot's Lanefull-off angle semantics).
+
 Confidence formula is ported verbatim from lateral_curv_ext.py's path_offset
 blend (width std tolerance + laneline probs, smooth not a hard cutoff).
 
@@ -28,11 +31,17 @@ import numpy as np
 from numpy import interp
 
 # Laneline confidence blend (verbatim from lateral_curv_ext.py path_offset blend)
-_WIDTH_TOLERANCE_BP = (2.4, 2.8, 3.75, 4.25)
-_WIDTH_TOLERANCE_V = (0.0, 0.81, 0.81, 0.59)
-_STD_TOLERANCE_BP = (0.3, 0.5)
-_STD_TOLERANCE_V = (0.81, 0.0)
-_CONFIDENCE_BP = (0.6, 0.8)
+# [FORD_BEND_CENTER_20261201] Confidence tolerance calibrated on Ford/Lincoln realdata.
+# Upstream width tolerance assumes 3.6-3.75m lanes; the model reports 2.6-2.8m here,
+# landing in the dead zone (width_tolerance 0.4-0.6) so confidence fell below 0.6 and
+# lane-line centering fully dropped out in bends (medium curves: scale>0 was 0%).
+# Widen the full-tolerance band to 2.5-3.3m and mildly lower the confidence gate;
+# keep prob/std gates strict so noisy lane lines are still rejected.
+_WIDTH_TOLERANCE_BP = (2.0, 2.5, 3.3, 4.3)
+_WIDTH_TOLERANCE_V = (0.0, 0.80, 0.80, 0.55)
+_STD_TOLERANCE_BP = (0.32, 0.52)
+_STD_TOLERANCE_V = (0.82, 0.0)
+_CONFIDENCE_BP = (0.5, 0.78)
 _CONFIDENCE_V = (0.0, 1.0)
 
 # Speed ramp (reuses curvature-mode centering authority envelope)
@@ -49,6 +58,9 @@ _CORRECTION_ROC_PER_TICK = 0.00015
 class LaneCenterTrim:
   def __init__(self):
     self._correction = 0.0
+    # BluePilot enable_lane_full_mode_ang: True = lane-line centering + offset;
+    # False = keep only the in-lane offset on the model path.
+    self.full_mode = True
 
   def reset(self) -> None:
     self._correction = 0.0
@@ -108,6 +120,8 @@ class LaneCenterTrim:
     return True, float(raw)
 
   def _laneline_blend(self, model, lookahead: float) -> tuple[float, float]:
+    if not self.full_mode:
+      return 0.0, 0.0
     try:
       lane_lines = model.laneLines
       probs = model.laneLineProbs

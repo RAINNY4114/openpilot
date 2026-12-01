@@ -338,6 +338,12 @@ class LincolnLayout(Widget):
       initial_state=_get_bool("dp_lct_enable"),
       callback=lambda val: _write_param("dp_lct_enable", 1 if val else 0),
     )
+    self._lct_fullmode_toggle = toggle_item_sp(
+      title=lambda: tr("Lanefull Mode (Angle)"),
+      description=lambda: tr("On: center on trusted lane lines plus bias. Off: apply only Lane Position Bias to the model path."),
+      initial_state=_get_bool("enable_lane_full_mode_ang", True),
+      callback=lambda val: _write_param("enable_lane_full_mode_ang", 1 if val else 0),
+    )
     self._lct_offset_item, self._lct_offset_action = _stepper_item(
       title=lambda: tr("Lane Position Bias"),
       description=lambda: tr("Target offset from lane center in meters. + = right, - = left."),
@@ -378,6 +384,7 @@ class LincolnLayout(Widget):
       LineSeparatorSP(40),
       self._lct_header,
       self._lct_toggle,
+      self._lct_fullmode_toggle,
       self._lct_offset_item,
       self._lct_strength_item,
     ]
@@ -401,6 +408,7 @@ class LincolnLayout(Widget):
     self._cone_toggle.action_item.set_state(_get_bool("ConeDetectionEnabled"))
     self._road_narrow_toggle.action_item.set_state(_get_bool("RoadNarrowEnabled"))
     self._road_shrink_toggle.action_item.set_state(_get_bool("RoadObsShrinkEnabled"))
+    self._lct_fullmode_toggle.action_item.set_state(_get_bool("enable_lane_full_mode_ang", True))
     self._seed_values()
     self._scroller.show_event()
 

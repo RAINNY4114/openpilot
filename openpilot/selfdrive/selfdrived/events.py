@@ -234,8 +234,14 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventName.bigModelFailed: {
-    ET.SOFT_DISABLE: soft_disable_alert("Big Model Failed"),
-    ET.PERMANENT: NormalPermanentAlert("Big Model Failed ", "Restart the car to retry,\nsmall model is still available", duration=20.),
+    # [FORD_BIGMODEL_GRACEFUL_20261130] eGPU runtime fallback already switched to the small model; keep
+    # driving and show a calm notice instead of a misleading "restart the car".
+    ET.WARNING: Alert(
+      "Big Model Unavailable",
+      "Continuing with the small model",
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.none, 3.),
+    ET.PERMANENT: NormalPermanentAlert("Big Model Unavailable", "Continuing with the small model", duration=5.),
   },
 
   EventName.lateralManeuver: {

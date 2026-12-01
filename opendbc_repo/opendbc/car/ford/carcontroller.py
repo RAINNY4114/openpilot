@@ -169,6 +169,7 @@ class FordPathAngleGate:
     self.enable_lane_positioning = bool(int(_read_param("dp_lct_enable", 0, int)))
     self.lane_center_offset = float(np.clip(_read_param("dp_lct_offset", 0.0, float), -0.5, 0.5))
     self.lane_center_strength = float(np.clip(_read_param("dp_lct_strength", 0.0, float), 0.0, 1.0))
+    self.lane_center_trim.full_mode = bool(int(_read_param("enable_lane_full_mode_ang", 1, int)))
 
   def set_context(self, model, lateral_delay):
     self.model = model

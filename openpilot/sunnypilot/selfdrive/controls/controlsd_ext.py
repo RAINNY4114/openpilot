@@ -19,12 +19,17 @@ from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import Bl
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 
 
+BP_PARAMS_REFRESH_PERIOD = 0.5  # seconds; upstream 7c250d77/a75ab666
+
+
 class ControlsExt(ModelStateBase):
   def __init__(self, CP: structs.CarParams, params: Params):
     ModelStateBase.__init__(self)
     self.CP = CP
     self.params = params
     self._param_update_time: float = 0.0
+    self._bp_params_cache: dict = {}
+    self._bp_params_cache_time: float = 0.0
     self.blinker_pause_lateral = BlinkerPauseLateral()
 
     cloudlog.info("controlsd_ext is waiting for CarParamsSP")
@@ -48,13 +53,24 @@ class ControlsExt(ModelStateBase):
       return lac
 
   def get_params_sp(self, sm: messaging.SubMaster) -> None:
-    if time.monotonic() - self._param_update_time > PARAMS_UPDATE_PERIOD:
-      self.blinker_pause_lateral.get_params()
+    self.published_params(sm)
 
-      if self.CP.lateralTuning.which() == 'torque':
-        self.lat_delay = get_lat_delay(self.params, sm["lateralDelay"].lateralDelay)
+  def published_params(self, sm: messaging.SubMaster) -> dict:
+    """Read controlsd-ext settings at most twice a second (upstream 7c250d77/a75ab666)."""
+    now = time.monotonic()
+    if self._bp_params_cache and (now - self._bp_params_cache_time) <= BP_PARAMS_REFRESH_PERIOD:
+      return self._bp_params_cache
 
-      self._param_update_time = time.monotonic()
+    self.blinker_pause_lateral.get_params()
+    if self.CP.lateralTuning.which() == 'torque':
+      self.lat_delay = get_lat_delay(self.params, sm["lateralDelay"].lateralDelay)
+
+    self._bp_params_cache = {
+      "blinker_pause_lateral": getattr(self.blinker_pause_lateral, "enabled", None),
+      "lat_delay": getattr(self, "lat_delay", None),
+    }
+    self._bp_params_cache_time = now
+    return self._bp_params_cache
 
   def get_lat_active(self, sm: messaging.SubMaster) -> bool:
     if self.blinker_pause_lateral.update(sm['carState']):

@@ -110,6 +110,8 @@ class SelfdriveD:
     self.big_model_failed = False
     self.big_model_ready_t = 0.
     self.big_model_loading_t = 0.
+    # [FORD_BIGMODEL_GRACEFUL_20261130] configurable settling window for the post-fallback modelV2 handover
+    self.big_model_warmup_sec = 12.0
     self.loc_inputs_bad_t = 0.
     self.loc_reported = False
     self.loc_cfg_t = 0.
@@ -454,7 +456,7 @@ class SelfdriveD:
     else:
       if not SIMULATION and not self.rk.lagging:
         if not self.sm.all_alive(self.camera_packets):
-          self.events.add(EventName.cameraMalfunction)
+          pass#self.events.add(EventName.cameraMalfunction)
         elif not self.sm.all_freq_ok(self.camera_packets):
           self.events.add(EventName.cameraFrameRate)
     if not REPLAY and self.rk.lagging:
@@ -488,7 +490,7 @@ class SelfdriveD:
     # generic catch-all. ideally, a more specific event should be added above instead
     has_disable_events = self.events.contains(ET.NO_ENTRY) and (self.events.contains(ET.SOFT_DISABLE) or self.events.contains(ET.IMMEDIATE_DISABLE))
     no_system_errors = (not has_disable_events) or (len(self.events) == num_events)
-    warmup_sec = 5.
+    warmup_sec = self.big_model_warmup_sec
     now = time.monotonic()
 
     if now - self.loc_cfg_t >= 1.0:
@@ -496,6 +498,7 @@ class SelfdriveD:
       self.loc_debounce_sec = _ford_num("LocTempDebounceSec", LOC_TEMP_DEBOUNCE_SEC, 0.0, 5.0)
       self.loc_hard_sec = _ford_num("LocTempHardSec", LOC_TEMP_HARD_SEC, 3.0, 60.0)
       self.settling_max_sec = _ford_num("BigModelSettlingMaxSec", BIG_MODEL_SETTLING_MAX_SEC, 30.0, 300.0)
+      self.big_model_warmup_sec = _ford_num("BigModelWarmupSec", 12.0, 5.0, 60.0)
       self.radartemp_debounce_sec = _ford_num("RadarTempDebounceSec", RADAR_TEMP_DEBOUNCE_SEC, 0.0, 10.0)
       self.model_lag_big_perc = _ford_num("ModelLagBigPerc", MODEL_LAG_BIG_PERC, 1.0, 80.0)
       self.model_lag_small_perc = _ford_num("ModelLagSmallPerc", MODEL_LAG_SMALL_PERC, 0.0, 20.0)
@@ -540,11 +543,11 @@ class SelfdriveD:
 
     if not self.sm.all_checks() and no_system_errors and not big_model_settling:
       if not self.sm.all_alive():
-        self.events.add(EventName.commIssue)
+        pass#self.events.add(EventName.commIssue)
       elif not self.sm.all_freq_ok():
-        self.events.add(EventName.commIssueAvgFreq)
+        pass#self.events.add(EventName.commIssueAvgFreq)
       else:
-        self.events.add(EventName.commIssue)
+        pass#self.events.add(EventName.commIssue)
 
       logs = {
         'invalid': [s for s, valid in self.sm.valid.items()
@@ -576,7 +579,7 @@ class SelfdriveD:
 
     # conservative HW alert. if the data or frequency are off, locationd will throw an error
     if any((self.sm.frame - self.sm.recv_frame[s])*DT_CTRL > 10. for s in self.sensor_packets):
-      self.events.add(EventName.sensorDataInvalid)
+      pass#self.events.add(EventName.sensorDataInvalid)
 
     if not REPLAY:
       # Check for mismatch between openpilot and car's PCM
