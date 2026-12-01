@@ -1831,6 +1831,18 @@
     ],
     "package": "Smart Cruise Control (SCC)"
   },
+  "Hyundai Kona Hybrid (without HDA II) 2024-26": {
+    "platform": "HYUNDAI_KONA_2ND_GEN",
+    "make": "Hyundai",
+    "brand": "hyundai",
+    "model": "Kona Hybrid (without HDA II)",
+    "year": [
+      "2024",
+      "2025",
+      "2026"
+    ],
+    "package": "Smart Cruise Control (SCC)"
+  },
   "Hyundai Kona Non-SCC 2019": {
     "platform": "HYUNDAI_KONA_NON_SCC",
     "make": "Hyundai",
@@ -2022,6 +2034,17 @@
     ],
     "package": "All"
   },
+  "Hyundai Tucson (without HDA II) 2025-26": {
+    "platform": "HYUNDAI_TUCSON_4TH_GEN",
+    "make": "Hyundai",
+    "brand": "hyundai",
+    "model": "Tucson (without HDA II)",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Smart Cruise Control (SCC)"
+  },
   "Hyundai Tucson Diesel 2019": {
     "platform": "HYUNDAI_TUCSON",
     "make": "Hyundai",
@@ -2055,12 +2078,13 @@
     ],
     "package": "Smart Cruise Control (SCC)"
   },
-  "Hyundai Tucson Plug-in Hybrid 2024": {
+  "Hyundai Tucson Plug-in Hybrid 2023-24": {
     "platform": "HYUNDAI_TUCSON_4TH_GEN",
     "make": "Hyundai",
     "brand": "hyundai",
     "model": "Tucson Plug-in Hybrid",
     "year": [
+      "2023",
       "2024"
     ],
     "package": "All"
@@ -2517,6 +2541,27 @@
     ],
     "package": "Smart Cruise Control (SCC)"
   },
+  "Kia Sorento (without HDA II) 2024-25": {
+    "platform": "KIA_SORENTO_2024",
+    "make": "Kia",
+    "brand": "hyundai",
+    "model": "Sorento (without HDA II)",
+    "year": [
+      "2024",
+      "2025"
+    ],
+    "package": "Smart Cruise Control (SCC)"
+  },
+  "Kia Sorento (without HDA II, Middle East only) 2024": {
+    "platform": "KIA_SORENTO_2024",
+    "make": "Kia",
+    "brand": "hyundai",
+    "model": "Sorento (without HDA II, Middle East only)",
+    "year": [
+      "2024"
+    ],
+    "package": "Smart Cruise Control (SCC)"
+  },
   "Kia Sorento Hybrid 2021-23": {
     "platform": "KIA_SORENTO_HEV_4TH_GEN",
     "make": "Kia",
@@ -2875,19 +2920,6 @@
     ],
     "package": "All"
   },
-  "Lincoln Nautilus 2018-21": {
-    "platform": "FORD_EXPLORER_MK6",
-    "make": "Lincoln",
-    "brand": "ford",
-    "model": "Nautilutus",
-    "year": [
-      "2018",
-      "2019",
-      "2020",
-      "2021"     
-    ],
-    "package": "Adaptive Cruise Control with Lane Centering"
-   },
   "Lincoln Aviator 2020-24": {
     "platform": "FORD_EXPLORER_MK6",
     "make": "Lincoln",
@@ -2916,6 +2948,19 @@
     ],
     "package": "Co-Pilot360 Plus"
   },
+  "Lincoln Nautilus 2018-21": {
+    "platform": "FORD_EXPLORER_MK6",
+    "make": "Lincoln",
+    "brand": "ford",
+    "model": "Nautilutus",
+    "year": [
+      "2018",
+      "2019",
+      "2020",
+      "2021"     
+    ],
+    "package": "Adaptive Cruise Control with Lane Centering"
+   },
   "MAN eTGE 2020-24": {
     "platform": "VOLKSWAGEN_CRAFTER_MK2",
     "make": "MAN",
@@ -3354,9 +3399,9 @@
     ],
     "package": "EyeSight Driver Assistance"
   },
-  "?koda Fabia 2022-23": {
+  "Škoda Fabia 2022-23": {
     "platform": "SKODA_FABIA_MK4",
-    "make": "?koda",
+    "make": "Škoda",
     "brand": "volkswagen",
     "model": "Fabia",
     "year": [
@@ -3365,9 +3410,9 @@
     ],
     "package": "Adaptive Cruise Control (ACC) & Lane Assist"
   },
-  "?koda Kamiq 2021-23": {
+  "Škoda Kamiq 2021-23": {
     "platform": "SKODA_KAMIQ_MK1",
-    "make": "?koda",
+    "make": "Škoda",
     "brand": "volkswagen",
     "model": "Kamiq",
     "year": [
@@ -3377,9 +3422,9 @@
     ],
     "package": "Adaptive Cruise Control (ACC) & Lane Assist"
   },
-  "?koda Karoq 2019-23": {
+  "Škoda Karoq 2019-23": {
     "platform": "SKODA_KAROQ_MK1",
-    "make": "?koda",
+    "make": "Škoda",
     "brand": "volkswagen",
     "model": "Karoq",
     "year": [
@@ -3391,9 +3436,9 @@
     ],
     "package": "Adaptive Cruise Control (ACC) & Lane Assist"
   },
-  "?koda Kodiaq 2017-23": {
+  "Škoda Kodiaq 2017-23": {
     "platform": "SKODA_KODIAQ_MK1",
-    "make": "?koda",
+    "make": "Škoda",
     "brand": "volkswagen",
     "model": "Kodiaq",
     "year": [
@@ -3407,9 +3452,9 @@
     ],
     "package": "Adaptive Cruise Control (ACC) & Lane Assist"
   },
-  "?koda Octavia 2015-19": {
+  "Škoda Octavia 2015-19": {
     "platform": "SKODA_OCTAVIA_MK3",
-    "make": "?koda",
+    "make": "Škoda",
     "brand": "volkswagen",
     "model": "Octavia",
     "year": [
@@ -3421,9 +3466,9 @@
     ],
     "package": "Adaptive Cruise Control (ACC) & Lane Assist"
   },
-  "?koda Octavia RS 2016": {
+  "Škoda Octavia RS 2016": {
     "platform": "SKODA_OCTAVIA_MK3",
-    "make": "?koda",
+    "make": "Škoda",
     "brand": "volkswagen",
     "model": "Octavia RS",
     "year": [
@@ -3431,9 +3476,9 @@
     ],
     "package": "Adaptive Cruise Control (ACC) & Lane Assist"
   },
-  "?koda Octavia Scout 2017-19": {
+  "Škoda Octavia Scout 2017-19": {
     "platform": "SKODA_OCTAVIA_MK3",
-    "make": "?koda",
+    "make": "Škoda",
     "brand": "volkswagen",
     "model": "Octavia Scout",
     "year": [
@@ -3443,9 +3488,9 @@
     ],
     "package": "Adaptive Cruise Control (ACC) & Lane Assist"
   },
-  "?koda Scala 2020-23": {
+  "Škoda Scala 2020-23": {
     "platform": "SKODA_KAMIQ_MK1",
-    "make": "?koda",
+    "make": "Škoda",
     "brand": "volkswagen",
     "model": "Scala",
     "year": [
@@ -3456,9 +3501,9 @@
     ],
     "package": "Adaptive Cruise Control (ACC) & Lane Assist"
   },
-  "?koda Superb 2015-22": {
+  "Škoda Superb 2015-22": {
     "platform": "SKODA_SUPERB_MK3",
-    "make": "?koda",
+    "make": "Škoda",
     "brand": "volkswagen",
     "model": "Superb",
     "year": [
@@ -4076,7 +4121,7 @@
     ],
     "package": "All"
   },
-  "Toyota Sienna 2021-23": {
+  "Toyota Sienna 2021-26": {
     "platform": "TOYOTA_SIENNA_4TH_GEN",
     "make": "Toyota",
     "brand": "toyota",
@@ -4084,7 +4129,10 @@
     "year": [
       "2021",
       "2022",
-      "2023"
+      "2023",
+      "2024",
+      "2025",
+      "2026"
     ],
     "package": "All"
   },
