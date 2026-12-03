@@ -346,7 +346,7 @@ class LincolnLayout(Widget):
     )
     self._lct_offset_item, self._lct_offset_action = _stepper_item(
       title=lambda: tr("Lane Position Bias"),
-      description=lambda: tr("Target offset from lane center in meters. + = right, - = left."),
+      description=lambda: tr("Target offset from lane center in meters. + = left, - = right."),
       key="dp_lct_offset",
       min_value=-50, max_value=50, step=1, scale=100.0,
       label_callback=lambda v: f"{v / 100.0:+.2f} m",

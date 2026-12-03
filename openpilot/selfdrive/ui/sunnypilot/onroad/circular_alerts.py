@@ -4,6 +4,8 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import time
+
 import pyray as rl
 
 from openpilot.cereal import log
@@ -12,6 +14,17 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import DeveloperUiState
 from openpilot.system.ui.lib.application import gui_app, FontWeight, FONT_SCALE
 from openpilot.system.ui.lib.text_measure import measure_text_cached
+
+
+# FORD_STANDSTILL_TIMER_20261202: upper bound for one frame delta so that a long UI
+# stall (screen off / process pause) cannot make the timer jump forward.
+_MAX_FRAME_DT = 1.0
+
+# FORD_STANDSTILL_TIMER_20261203: Ford only asserts DesiredTorqBrk.VehStop_D_Stat for
+# ACC stop-and-hold. Normal brake-to-stop at a light leaves carState.standstill False
+# (0 of 902 vEgo<0.2 frames in realdata), so the timer never showed. Treat the car as
+# stopped by speed as well, without touching carState for the control stack.
+_STANDSTILL_VEGO = 0.15  # m/s
 
 
 class CircularAlertsRenderer:
@@ -24,18 +37,25 @@ class CircularAlertsRenderer:
     self._green_light_alert = False
     self._lead_depart_alert = False
     self._standstill_elapsed_time = 0.0
+    self._last_update_time = time.monotonic()  # FORD_STANDSTILL_TIMER_20261202
     self._is_standstill = False
     self._alert_text = ""
     self._alert_img = None
     self._allow_e2e_alerts = False
 
   def update(self) -> None:
+    # FORD_STANDSTILL_TIMER_20261202: wall-clock delta instead of 1/target_fps
+    now = time.monotonic()
+    elapsed = min(now - self._last_update_time, _MAX_FRAME_DT)
+    self._last_update_time = now
+
     sm = ui_state.sm
     lp_sp = sm['longitudinalPlanSP']
     car_state = sm['carState']
     self._green_light_alert = lp_sp.e2eAlerts.greenLightAlert
     self._lead_depart_alert = lp_sp.e2eAlerts.leadDepartAlert
-    self._is_standstill = car_state.standstill
+    # FORD_STANDSTILL_TIMER_20261203: speed fallback for Ford (VehStop_D_Stat is unreliable)
+    self._is_standstill = bool(car_state.standstill) or abs(car_state.vEgo) < _STANDSTILL_VEGO
 
     if not ui_state.started:
       self._standstill_elapsed_time = 0.0
@@ -61,7 +81,7 @@ class CircularAlertsRenderer:
 
     elif ui_state.standstill_timer and self._is_standstill:
       self._alert_img = None
-      self._standstill_elapsed_time += 1.0 / gui_app.target_fps
+      self._standstill_elapsed_time += elapsed  # FORD_STANDSTILL_TIMER_20261202
       minute = int(self._standstill_elapsed_time / 60)
       second = int(self._standstill_elapsed_time - (minute * 60))
       self._alert_text = f"{minute:01d}:{second:02d}"

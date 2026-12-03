@@ -49,7 +49,7 @@ from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
-from openpilot.sunnypilot.selfdrive.controls.lib.blendful import Blendful  # FORD_BLENDFUL_DEFAULT_MODEL
+from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
@@ -66,6 +66,7 @@ PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 120
 CHESTNUT_USB_GUARD_TIMEOUT = 60.0
 CHESTNUT_USB_POWER_TIMEOUT = 40.0
+CHESTNUT_MIN_LINK_MBPS = USB3_MIN_SPEED  # FORD_CHESTNUT_LINK_GUARD_20261202
 
 assert max(CHESTNUT_USB_GUARD_TIMEOUT, CHESTNUT_USB_POWER_TIMEOUT) < BIG_MODEL_TIMEOUT, \
   "chestnut USB guard must finish before BIG_MODEL_TIMEOUT"
@@ -117,6 +118,14 @@ def _resolve_chestnut_pkl(bundle):
       return p, 'fallback'
   return None, None
 
+def _chestnut_link_speeds() -> list[int]:
+  # FORD_CHESTNUT_LINK_GUARD_20261202
+  try:
+    return [int(n.get('speed') or 0) for n in chestnut_nodes()]
+  except Exception:
+    return []
+
+
 def _resolve_chestnut_gate():
   if os.path.exists("/data/chestnut_off"):
     egpu('gate', chestnut=False, reason='manual_off')
@@ -129,14 +138,26 @@ def _resolve_chestnut_gate():
   compiled = chestnut_compiled()
   fmt = _pkl_format(pkl) if pkl else 'missing'
 
-  gate = pkl is not None and present
+  # FORD_CHESTNUT_LINK_GUARD_20261202: a chestnut that enumerates below USB3 (e.g. 12 Mbps)
+  # cannot move the 759 MB big model inside BIG_MODEL_TIMEOUT (12 Mbps -> ~500 s). Skip it
+  # up front instead of blocking modeld for CHESTNUT_USB_GUARD_TIMEOUT, burning the single
+  # per-boot retry budget and raising "Big Model Unavailable" for a link problem.
+  speeds = _chestnut_link_speeds()
+  slow_link = present and bool(speeds) and max(speeds) < CHESTNUT_MIN_LINK_MBPS
+
+  gate = pkl is not None and present and not slow_link
   egpu('gate', chestnut=gate, pkl=pkl, pkl_src=pkl_src, pkl_fmt=fmt, present=present,
-       cable=cable, compiled=compiled,
+       cable=cable, compiled=compiled, speeds=speeds, slow_link=slow_link,
        bundle_generation=getattr(bundle, 'generation', None),
        bundle_models=len(bundle.models) if bundle is not None else 0)
 
   if pkl is not None and fmt != 'v2':
     egpu('gate_pkl_bad_fmt', pkl=pkl, pkl_fmt=fmt, pkl_src=pkl_src)
+  elif pkl is not None and present and slow_link:
+    egpu('gate_slow_link', pkl=pkl, pkl_src=pkl_src, speeds=speeds,
+         min_mbps=CHESTNUT_MIN_LINK_MBPS)
+    cloudlog.error(f"[eGPU] chestnut link degraded ({speeds} Mbps < {CHESTNUT_MIN_LINK_MBPS}), "
+                   f"skip big model this boot, running the small model")
   elif pkl is not None and not present:
     egpu('gate_wait_hw', pkl=pkl, pkl_src=pkl_src, cable=cable, usb=usb_snapshot())
   return gate

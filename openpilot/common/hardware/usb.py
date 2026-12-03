@@ -101,6 +101,28 @@ def get_usb_state() -> list[dict]:
   return devices
 
 
+# FORD_CHESTNUT_DEBOUNCE_20261202: set_usb_state runs at ~1 Hz. A one-tick USB dropout used to
+# flip deviceState.chestnutPresent to False immediately, which made selfdrived raise
+# bigModelFailed for a hiccup that recovers in well under a second. Require
+# _CHESTNUT_MISS_TICKS consecutive misses before reporting the chestnut as gone.
+_CHESTNUT_MISS_TICKS = 5
+_chestnut_miss_count = 0
+_chestnut_seen = False
+
+
+def _chestnut_present_debounced(present: bool) -> bool:
+  global _chestnut_miss_count, _chestnut_seen
+  if present:
+    _chestnut_seen = True
+    _chestnut_miss_count = 0
+    return True
+  if not _chestnut_seen:
+    # never enumerated since boot: report gone immediately, do not invent a grace window
+    return False
+  _chestnut_miss_count += 1
+  return _chestnut_miss_count < _CHESTNUT_MISS_TICKS
+
+
 def set_usb_state(device_state, devices: list[dict]) -> None:
   entries = device_state.usbState.init('devices', len(devices))
 
@@ -119,7 +141,7 @@ def set_usb_state(device_state, devices: list[dict]) -> None:
     if is_chestnut_usb_id(entry.vendorId, entry.productId):
       chestnut_present = True
 
-  device_state.chestnutPresent = chestnut_present
+  device_state.chestnutPresent = _chestnut_present_debounced(chestnut_present)
   device_state.usbState.connected = cable_connected()
 
 CHESTNUT_PRE_POWER_FILE = Path("/data/ford_params/dp_chestnut_pre_power")
