@@ -62,10 +62,13 @@ _LOOKAHEAD_MIN_M = 8.0
 _LOOKAHEAD_MAX_M = 35.0
 _MAX_RAW_CORRECTION = 0.004
 _SMOOTH_TAU_S = 0.4
-_CORRECTION_ROC_PER_TICK = 0.00020
+_CORRECTION_ROC_PER_TICK = 0.00004  # 0.004 1/m/s at the real 100 Hz rate
 
 # --- world-model assisted curve centering -----------------------------------
-_TICK_S = 0.05                    # 20 Hz control tick
+# carcontroller.update() is called by card.py at Ratekeeper(100), i.e. 100 Hz
+# (opendbc/car/interfaces.py:122).  These were 0.05 (20 Hz) and made every
+# time constant 5x faster than designed.  [FORD_LCT_TICK_20261203]
+_TICK_S = 0.01                    # 100 Hz control tick
 _LINE_STD_BP = (0.20, 0.60)        # per-line std -> quality multiplier
 _LINE_STD_V = (1.0, 0.0)
 _SINGLE_LINE_MIN_Q = 0.35         # min per-line quality to reconstruct center
@@ -73,7 +76,9 @@ _TRUST_RELEASE_TAU_S = 1.2        # hold trust through short dropouts
 _WIDTH_LEARN_TAU_S = 8.0          # slowly learn lane width from two good lines
 _WIDTH_CLIP = (2.7, 4.5)
 _NEAR_CURVE_BP = (0.003, 0.012)    # |model curvature| -> near-field weight
-_NEAR_CURVE_V = (0.0, 0.60)
+# 433k-frame realdata replay: enabling this made BOTH directions worse
+# (left 0.2347->0.2237, right 0.2681->0.2646 with it off).  Kept disabled.
+_NEAR_CURVE_V = (0.0, 0.0)
 _NEAR_LOOKAHEAD_M = 6.0            # geometry scale for the near-field term
 
 
