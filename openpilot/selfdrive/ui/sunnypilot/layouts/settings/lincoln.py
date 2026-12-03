@@ -359,6 +359,17 @@ class LincolnLayout(Widget):
       label_callback=lambda v: f"{v}%",
     )
 
+    self._multi_lead_toggle = toggle_item_sp(
+      title=lambda: tr("Multi-lead vehicles"),
+      description=lambda: tr(
+        "Draw the nearest radar target in the left lane, your lane and the right lane "
+        "as car outlines with their own speed. Radar-only, display-only - it never "
+        "touches steering or speed control."
+      ),
+      initial_state=_get_bool("MultiLeadDisplay"),
+      callback=lambda val: _write_param("MultiLeadDisplay", 1 if val else 0),
+    )
+
     self._seed_values()
 
     return [
@@ -387,6 +398,8 @@ class LincolnLayout(Widget):
       self._lct_fullmode_toggle,
       self._lct_offset_item,
       self._lct_strength_item,
+      LineSeparatorSP(40),
+      self._multi_lead_toggle,
     ]
 
   def _seed_values(self):
@@ -409,6 +422,7 @@ class LincolnLayout(Widget):
     self._road_narrow_toggle.action_item.set_state(_get_bool("RoadNarrowEnabled"))
     self._road_shrink_toggle.action_item.set_state(_get_bool("RoadObsShrinkEnabled"))
     self._lct_fullmode_toggle.action_item.set_state(_get_bool("enable_lane_full_mode_ang", True))
+    self._multi_lead_toggle.action_item.set_state(_get_bool("MultiLeadDisplay"))
     self._seed_values()
     self._scroller.show_event()
 

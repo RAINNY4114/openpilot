@@ -11,6 +11,7 @@ from openpilot.system.ui.lib.shader_polygon import draw_polygon, Gradient
 from openpilot.system.ui.widgets import Widget
 
 from openpilot.selfdrive.ui.sunnypilot.onroad.model_renderer import ChevronMetrics, ModelRendererSP
+from openpilot.selfdrive.ui.sunnypilot.onroad.multi_lead import draw_multi_lead
 
 CLIP_MARGIN = 500
 MIN_DRAW_DISTANCE = 10.0
@@ -126,8 +127,10 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     self.blendful.draw(self._rect)
 
     if render_lead_indicator and radar_state:
-      self._draw_lead_indicator()
-      self.chevron_metrics.draw_lead_status(sm, radar_state, self._rect, self._lead_vehicles)
+      # FORD_MULTI_LEAD_20261203: when enabled this replaces the chevron display
+      if not draw_multi_lead(self, sm, radar_state, self._rect):
+        self._draw_lead_indicator()
+        self.chevron_metrics.draw_lead_status(sm, radar_state, self._rect, self._lead_vehicles)
 
   def _update_raw_points(self, model):
     """Update raw 3D points from model data"""
