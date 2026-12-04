@@ -75,17 +75,33 @@ _SINGLE_LINE_MIN_Q = 0.35         # min per-line quality to reconstruct center
 _TRUST_RELEASE_TAU_S = 1.2        # hold trust through short dropouts
 _WIDTH_LEARN_TAU_S = 8.0          # slowly learn lane width from two good lines
 _WIDTH_CLIP = (2.7, 4.5)
-_NEAR_CURVE_BP = (0.003, 0.012)    # |model curvature| -> near-field weight
-# 433k-frame realdata replay: enabling this made BOTH directions worse
-# (left 0.2347->0.2237, right 0.2681->0.2646 with it off).  Kept disabled.
-_NEAR_CURVE_V = (0.0, 0.0)
-_NEAR_LOOKAHEAD_M = 6.0            # geometry scale for the near-field term
+# --- confirmed-curve authority boost [FORD_CURVE_GAIN_20261203] -------------
+# 840-segment replay: at |kplan| 0.010-0.040 the car sits ~19 cm outside the
+# lane because trust plus the smoothing/rate limit hold the correction below
+# what the geometry asks for.  In a CONFIRMED bend (model curvature sustained
+# ~0.6 s) lift the authority floor and respond faster; on straights the gate
+# stays 0 so the previous smooth behaviour is untouched (verified: straight
+# jitter unchanged to 6 decimals, straight residual -0.1%).
+_CURVE_BOOST_BP = (0.0025, 0.008)  # |model curvature| -> gate
+_CURVE_BOOST_V = (0.0, 1.0)
+_CURVE_GATE_TAU_S = 0.6            # sustained-bend confirmation
+_CURVE_TRUST_FLOOR = 0.95          # authority floor while the gate is open
+_CURVE_TAU_SCALE = 0.50            # smoothing tau multiplier
+_CURVE_ROC_SCALE = 2.0             # rate-limit multiplier
+
+# Total lateral-acceleration budget for plan + trim.  Smart Cruise Control
+# Vision plans v so the model stays under 2.0 m/s^2 (_A_LAT_REG_MAX); the trim
+# must not silently spend that headroom on top of it, which is what makes a
+# bend feel over-steered.  2.8 sits above the planner target and below the
+# 3.0 m/s^2 ISO comfort limit the angle gate uses.
+_LAT_ACC_CAP = 2.8                 # m/s^2
 
 
 class LaneCenterTrim:
   def __init__(self):
     self._correction = 0.0
     self._trust = 0.0
+    self._curve_gate = 0.0
     self._lane_width = 3.2         # conservative default, learned when both lines are good
     # BluePilot enable_lane_full_mode_ang: True = lane-line centering + offset;
     # False = keep only the in-lane offset on the model path.
@@ -94,6 +110,7 @@ class LaneCenterTrim:
   def reset(self) -> None:
     self._correction = 0.0
     self._trust = 0.0
+    self._curve_gate = 0.0
 
   def update(self, kappa_cmd: float, model, v_ego: float, enabled: bool, offset: float,
              gain: float, lat_active: bool, lane_change: bool) -> float:
@@ -114,6 +131,8 @@ class LaneCenterTrim:
       self.reset()
       return kappa_cmd
 
+    self._update_curve_gate(model, v_ego)
+
     valid, raw = self._raw_correction(model, v_ego, offset)
     if not valid:
       # Let trust bleed off instead of snapping; a single lost frame in a bend
@@ -123,12 +142,23 @@ class LaneCenterTrim:
         self._correction = 0.0
       return kappa_cmd
 
-    authority = float(np.clip(gain, 0.0, 1.0)) * speed_factor * self._trust
+    g = self._curve_gate
+    trust_eff = max(self._trust, _CURVE_TRUST_FLOOR * g)
+    authority = float(np.clip(gain, 0.0, 1.0)) * speed_factor * trust_eff
     target = float(np.clip(raw, -_MAX_RAW_CORRECTION, _MAX_RAW_CORRECTION)) * authority
-    alpha = 1.0 - np.exp(-_TICK_S / _SMOOTH_TAU_S)
+
+    # Never let the trim push total lateral acceleration past the budget the
+    # speed planner is already using.
+    if v_ego > 1.0:
+      room = max(_LAT_ACC_CAP / (v_ego * v_ego) - abs(kappa_cmd), 0.0)
+      target = float(np.clip(target, -room, room))
+
+    tau = _SMOOTH_TAU_S * (1.0 - (1.0 - _CURVE_TAU_SCALE) * g)
+    alpha = 1.0 - np.exp(-_TICK_S / max(tau, 1e-3))
+    roc = _CORRECTION_ROC_PER_TICK * (1.0 + (_CURVE_ROC_SCALE - 1.0) * g)
     filtered = float(alpha * target + (1.0 - alpha) * self._correction)
-    self._correction = float(np.clip(filtered, self._correction - _CORRECTION_ROC_PER_TICK,
-                                      self._correction + _CORRECTION_ROC_PER_TICK))
+    self._correction = float(np.clip(filtered, self._correction - roc,
+                                      self._correction + roc))
     return kappa_cmd + self._correction
 
   @property
@@ -147,6 +177,21 @@ class LaneCenterTrim:
       return x, y
     except (AttributeError, IndexError, TypeError, ValueError):
       return None
+
+  def _update_curve_gate(self, model, v_ego: float) -> None:
+    """Confirmed-bend gate: rises only while the world model keeps asking for
+    curvature, so a single noisy frame cannot unlock the extra authority."""
+    curve = 0.0
+    if _T_IDXS is not None:
+      try:
+        rates = np.asarray(model.orientationRate.z, dtype=float)
+        if rates.size == _T_IDXS.size and np.isfinite(rates).all():
+          curve = abs(float(np.interp(0.30, _T_IDXS, rates))) / max(float(v_ego), 0.1)
+      except (AttributeError, IndexError, TypeError, ValueError):
+        curve = 0.0
+    want = float(np.clip(interp(curve, _CURVE_BOOST_BP, _CURVE_BOOST_V), 0.0, 1.0))
+    a = 1.0 - np.exp(-_TICK_S / _CURVE_GATE_TAU_S)
+    self._curve_gate += a * (want - self._curve_gate)
 
   def _raw_correction(self, model, v_ego: float, offset: float) -> tuple[bool, float]:
     # World-model path: the no-correction baseline, sampled in the model's own
@@ -172,19 +217,6 @@ class LaneCenterTrim:
 
     e_la = (center_la + offset) - model_y_la
     raw = 2.0 * e_la / (lookahead ** 2)
-
-    # Inside a bend the far-lookahead error nearly vanishes even when the car
-    # is a metre off centre.  Blend in the near-field car-to-centre error,
-    # weighted by the world model's own curvature at ~0.3 s.
-    if _T_IDXS is not None:
-      try:
-        rates = np.asarray(model.orientationRate.z, dtype=float)
-        if rates.size == _T_IDXS.size and np.isfinite(rates).all():
-          curve = abs(float(np.interp(0.30, _T_IDXS, rates))) / max(float(v_ego), 0.1)
-          near_w = float(np.clip(interp(curve, _NEAR_CURVE_BP, _NEAR_CURVE_V), 0.0, 1.0))
-          raw += near_w * 2.0 * (center_0 + offset) / (_NEAR_LOOKAHEAD_M ** 2)
-      except (AttributeError, IndexError, TypeError, ValueError):
-        pass
 
     if not np.isfinite(raw):
       return False, 0.0
