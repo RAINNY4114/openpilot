@@ -56,6 +56,12 @@ class RADAR:
   DELPHI_ESR = 'ford_fusion_2018_adas'
   DELPHI_MRR = 'FORD_CADS'
 
+  # Smartmicro MR76 auxiliary radar.
+  #
+  # This is NOT a DBC filename.
+  # RadarInterface handles MR76 directly from raw CAN frames.
+  MR76 = 'MR76'
+
 
 class Footnote(Enum):
   FOCUS = CarFootnote(
@@ -83,7 +89,7 @@ class FordCarDocs(CarDocs):
 
 
 @dataclass
-class FordPlatformConfig(PlatformConfig[FordCarDocs]):
+class FordPlatformConfig(PlatformConfig):
   dbc_dict: DbcDict = field(default_factory=lambda: {
     Bus.pt: 'ford_lincoln_base_pt',
     Bus.radar: RADAR.DELPHI_MRR,
@@ -144,6 +150,10 @@ class CAR(Platforms):
       FordCarDocs("Ford Explorer 2020-24", hybrid=True),  # Hybrid: Limited and Platinum only
       FordCarDocs("Lincoln Aviator 2020-24", "Co-Pilot360 Plus", plug_in_hybrid=True),  # Hybrid: Grand Touring only
     ],
+    CarSpecs(wheelbase=3.025, steerRatio=16.8),
+  )
+  LINCOLN_NAUTILUS = FordPlatformConfig(
+    [FordCarDocs("Lincoln Nautilus 2018-21", "Adaptive Cruise Control with Lane Centering")],
     CarSpecs(wheelbase=3.025, steerRatio=16.8),
   )
   FORD_EXPEDITION_MK4 = FordCANFDPlatformConfig(
