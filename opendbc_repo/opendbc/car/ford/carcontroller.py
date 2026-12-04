@@ -148,6 +148,7 @@ class FordPathAngleGate:
     self.kappa_blend = 0.0
     self.blend_eff = 0.0
     self.dbc_sat = False
+    self._unwind_latch = False
     self.dev_limited = False
     self.angle_rate_limited = False
     self.human_turn = HumanTurnDetector()
@@ -224,7 +225,16 @@ class FordPathAngleGate:
     self.kappa_blend = kappa_plan
     self.blend_eff = 0.0
     self.dev_limited = False
+    # dbc_sat 保留原语义(仅当前帧饱和)供 blend 退出判定使用，避免长锁存
+    # 把 blend 全程压到 0.25 倍。回转限速另用滞回锁存 _unwind_latch。
     self.dbc_sat = abs(self.c1) >= self._PA_MAX * 0.90
+    # 滞回锁存：进入用高阈值(饱和)，退出用低阈值(回正接近完成)。
+    # 原实现每帧重算，一旦把 c1 压到阈值以下限速立即失效，unwind_rate
+    # 实际只覆盖窄带，余下全程按 pa_step 全速回正(两段式甩盘)。
+    if self.dbc_sat:
+      self._unwind_latch = True
+    elif abs(self.c1) <= self._PA_MAX * 0.05:
+      self._unwind_latch = False
 
     if self.mode <= 0:
       self.vlt = 0.0
@@ -307,6 +317,7 @@ class FordPathAngleGate:
       self.human_turn_active = False
       self.angle_rate_limited = False
       self.dev_limited = False
+      self._unwind_latch = False
       return 0.0, kappa
 
     if self.human_turn_active:
@@ -319,6 +330,7 @@ class FordPathAngleGate:
       self._k_plan_last = kappa
       self.angle_rate_limited = False
       self.dev_limited = False
+      self._unwind_latch = False
       return 0.0, 0.0
 
     kappa = self._shape_kappa(kappa, v, current_curvature)
@@ -355,7 +367,8 @@ class FordPathAngleGate:
       return 0.0, kappa_passthrough
 
     if a_target == 0.0 and self.alpha <= 1e-9:
-      self.c1 = 0.0
+      # 原实现直接 c1=0.0，高速残余 path angle 会瞬间跳变引起弹回。
+      self.c1 = self._move(self.c1, 0.0, min(self._pa_step(v), self.unwind_rate / self._FREQ))
       if self.mode >= 2:
         # P3: below min_v relax c2 toward zero instead of tracking planner
         # curvature. At launch alpha=0 and a_target=0, so this branch is taken;
@@ -368,20 +381,34 @@ class FordPathAngleGate:
       else:
         self.c2 = kappa
       self._k_last = kappa
-      return 0.0, self.c2
+      # 返回平滑后的 c1：原实现返回 0.0，内部即使保留 c1 状态也无意义，
+      # CAN 上方向盘直接跳到 0，出弯产生弹回。
+      return self.c1, self.c2
 
     a = self._step_alpha(a_target, kappa, v)
 
     c1_t = float(np.clip(a * (-kappa * v * self.gain), -self._PA_MAX, self._PA_MAX))
     c2_t = (1.0 - a) * kappa
 
-    if self.dbc_sat and abs(self.c1) > abs(c1_t):
+    # 回转限速：锁存期间限制 |c1| 每步回落幅度，覆盖整个回正过程。
+    cur = float(self.c1)
+    # 符号翻转(过零)无论 latch 状态都限速，避免最后一帧全速反打。
+    unwinding = (c1_t * cur < 0.0) or (self._unwind_latch and abs(c1_t) < abs(cur))
+    if unwinding:
       max_drop = self.unwind_rate / self._FREQ
-      if abs(self.c1) - abs(c1_t) > max_drop:
-        mag = abs(self.c1) - max_drop
-        c1_t = mag if self.c1 >= 0 else -mag
+      mag = max(abs(cur) - max_drop, 0.0)
+      # 符号翻转时保留目标方向但限制过零速率，不再用 cur 的符号钳住目标。
+      if c1_t * cur < 0.0:
+        c1_t = math.copysign(mag, c1_t)
+      elif abs(c1_t) < mag:
+        c1_t = math.copysign(mag, c1_t)
 
-    self.c1 = self._move(self.c1, c1_t, self._pa_step(v))
+    # 回正步长取 pa_step 与 unwind 预算的较小者；同向加大保持原 pa_step，
+    # 不拖慢入弯响应。
+    step = self._pa_step(v)
+    if unwinding:
+      step = min(step, self.unwind_rate / self._FREQ)
+    self.c1 = self._move(cur, c1_t, step)
     self.c2 = self._move(self.c2, c2_t, self._curv_step(v))
     self.angle_rate_limited = bool(abs(self.c1 - c1_t) > 1e-9)
     self._k_last = kappa
