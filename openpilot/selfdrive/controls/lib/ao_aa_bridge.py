@@ -238,9 +238,11 @@ class _RadarObstacleEvidence:
       if samples >= RADAR_MIN_SAMPLES and (now - since) >= RADAR_MIN_CONFIRM_S:
         candidates.append((d, y, vr, since, samples))
     self._tracks = tracks
-    if len(candidates) != 1:
+    if not candidates:
       return None
-    return candidates[0]
+    # 多个确认目标并存时选最近的：距离最小 = 风险最高。
+    # 原实现 len()!=1 直接丢弃全部证据，双目标场景既不转向也不刹车。
+    return min(candidates, key=lambda c: c[0])
 
 
 
@@ -350,8 +352,20 @@ class AoAaBridge:
     param_fresh = _read_num("AOMr76Fresh", 0.0) != 0.0
     param_lane = int(_read_num("AOMr76Lane", 0.0))
     aux_fresh, aux_lane, aux_age = _read_mr76_aux()
+    # AOMr76Fresh/AOMr76Lane 是调试注入参数，没有内嵌时间戳。
+    # 原实现一旦置 1 就"永久新鲜"，mr76d 退出后陈旧目标会一直否决车道。
+    # 用参数文件 mtime 做新鲜度校验，超时后回退到带时间戳的 aux 通道。
+    param_age = None
     if param_fresh:
-      mr76_fresh, mr76_lane, mr76_age = True, param_lane, 0.0
+      try:
+        _st = os.stat(os.path.join(PARAM_DIRS[0], "AOMr76Fresh"))
+        param_age = max(0.0, time.time() - _st.st_mtime)
+      except Exception:
+        param_age = None
+    # 调试参数窗口比 JSON 通道宽松（2s），避免正常高频刷新被误判为陈旧。
+    param_fresh = bool(param_fresh and param_age is not None and param_age <= 2.0)
+    if param_fresh:
+      mr76_fresh, mr76_lane, mr76_age = True, param_lane, param_age
     elif aux_fresh:
       mr76_fresh, mr76_lane, mr76_age = True, aux_lane, aux_age
     else:
@@ -537,6 +551,7 @@ class AoAaBridge:
             radar_pts.append((int(p.trackId), d, y, vr))
       radar_evidence = self.aa_radar.update(now, radar_pts)
 
+      hold_s = float(cfg.get("obs_hold_sec", 0.0))
       obs_d, obs_vr, obs_in_path = None, None, False
       if radar_evidence is not None:
         obs_d, obs_vr, obs_in_path = radar_evidence[0], radar_evidence[2], True
@@ -545,9 +560,16 @@ class AoAaBridge:
         self._obs_hold["vr"] = obs_vr
         self._obs_hold["t"] = now
       else:
-        self._clear_obs()
-
-      hold_s = float(cfg.get("obs_hold_sec", 0.0))
+        # 雷达瞬断一帧不应立刻撤销避险：在 hold 窗口内沿用最近一次确认的目标。
+        # 原实现 hold_s 计算后从未使用，0.45s 去抖参数完全失效。
+        held_t = float(self._obs_hold.get("t", 0.0))
+        if hold_s > 0.0 and held_t > 0.0 and (now - held_t) <= hold_s:
+          if self._obs_hold.get("d") is not None:
+            obs_d = self._obs_hold["d"]
+            obs_vr = self._obs_hold["vr"]
+            obs_in_path = True
+        else:
+          self._clear_obs()
 
       # 2026-11-18 user directive: AA lateral safety is LIDAR-ONLY.
       #   - No MR76 rear-distance is added and MR76 never gates an AA steer.
