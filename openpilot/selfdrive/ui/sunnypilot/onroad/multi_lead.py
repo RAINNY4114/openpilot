@@ -79,8 +79,9 @@ ALPHA_RISE = 0.10
 ALPHA_FALL = 0.06
 
 # --- visual ---------------------------------------------------------------
-FONT_SIZE = 34
-TEXT_GAP = 6
+FONT_SIZE = 54
+TEXT_GAP = 10
+TEXT_COLOR = (255, 214, 10)   # amber-yellow, reads well over any road surface
 
 
 def _read_param(key, default=None):
@@ -298,7 +299,9 @@ def draw_multi_lead(renderer, sm, radar_state, rect) -> bool:
     ts = measure_text_cached(font, text, FONT_SIZE, 0)
     tx = int(np.clip(cx - ts.x / 2, 8, max(8, rect.width - ts.x - 8)))
     ty = int(min(cy + sz * 0.62 + TEXT_GAP, rect.height - ts.y - 8))
-    rl.draw_text_ex(font, text, rl.Vector2(tx + 2, ty + 2), FONT_SIZE, 0, rl.Color(0, 0, 0, int(a * 0.8)))
-    rl.draw_text_ex(font, text, rl.Vector2(tx, ty), FONT_SIZE, 0, rl.Color(255, 255, 255, a))
+    shadow = rl.Color(0, 0, 0, int(a * 0.85))
+    rl.draw_text_ex(font, text, rl.Vector2(tx + 3, ty + 3), FONT_SIZE, 0, shadow)
+    rl.draw_text_ex(font, text, rl.Vector2(tx, ty), FONT_SIZE, 0,
+                    rl.Color(TEXT_COLOR[0], TEXT_COLOR[1], TEXT_COLOR[2], a))
 
   return True
