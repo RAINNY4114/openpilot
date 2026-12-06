@@ -31,7 +31,7 @@ IMPORTANT — two device-specific constraints handled here:
 """
 import os
 
-import pyray as rl
+import raylib_nb as rl
 from collections.abc import Callable
 
 from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos, TextAlignment, TextAlignmentVertical
@@ -174,10 +174,13 @@ class DirectOptionAction(ItemAction):
     self._button(self._plus_rect, "+", self._plus)
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
-    if self._minus and rl.check_collision_point_rec(mouse_pos, self._minus_rect):
+    # [MOUSEPOS_VEC2_20261205] raylib expects Vector2, not MousePos.
+    # Passing MousePos raised TypeError and killed the UI on every touch.
+    _mp = rl.Vector2(mouse_pos.x, mouse_pos.y)
+    if self._minus and rl.check_collision_point_rec(_mp, self._minus_rect):
       self.value = max(self.min_value, self.value - self.step)
       self._commit()
-    elif self._plus and rl.check_collision_point_rec(mouse_pos, self._plus_rect):
+    elif self._plus and rl.check_collision_point_rec(_mp, self._plus_rect):
       self.value = min(self.max_value, self.value + self.step)
       self._commit()
 

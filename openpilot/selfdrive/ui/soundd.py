@@ -20,7 +20,7 @@ SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
 MAX_VOLUME = 1.0
 MIN_VOLUME = 0.1
-ALERT_RAMP_TIME = 4 # seconds to ramp to max volume for warningImmediate
+ALERT_RAMP_TIME = 4 # seconds to ramp to max volume for immediate warnings
 SELFDRIVE_STATE_TIMEOUT = 5 # 5 seconds
 FILTER_DT = 1. / (micd.SAMPLE_RATE / micd.FFT_SAMPLES)
 
@@ -41,6 +41,14 @@ BSM_VOICE_VOLUME_PARAM = "dp_bsm_voice_volume_pct"
 BSM_VOICE_PARAM_PERIOD = 1.0
 
 AO_ALERT_ENABLE_PARAM = "AOAlertEnabled"
+# [AO_SOURCE_20261204] the alert toggle is only the prompt switch; whether the
+# overtake feature is armed is a separate switch.
+AO_OVERTAKE_ENABLE_PARAM = "AutoOvertakeEnabled"
+# "<direction>,<monotonic_ts>" written by modeld only for a real AO request.
+AO_VOICE_REQUEST_PARAM = "AOVoiceRequest"
+# "<request_ts>" echoed back once the prompt really started.
+AO_VOICE_ACK_PARAM = "AOVoiceAck"
+AO_VOICE_REQUEST_MAX_AGE_S = 1.0
 AO_MANEUVER_VOICE_MIN_INTERVAL_S = 2.0
 BSM_VOICE_DEFAULT_INTERVAL_S = 3.0
 BSM_VOICE_MIN_INTERVAL_S = 1.0
@@ -72,6 +80,19 @@ def read_param_int(key: str, default: int) -> int:
   except (TypeError, ValueError):
     return default
 
+def write_param_direct(key: str, value: str) -> bool:
+  # [AO_SOURCE_20261204] mirror read_param_direct's locations so a reader that
+  # prefers either the shm cache or the persistent store sees the value.
+  wrote = False
+  for path in (f"{FORK_PARAM_DIR}/{key}", f"/dev/shm/params/{key}", f"/data/params/d/{key}"):
+    try:
+      with open(path, "w") as f:
+        f.write(value)
+      wrote = True
+    except Exception:
+      continue
+  return wrote
+
 AudibleAlert = log.SelfdriveState.AudibleAlert
 AudibleAlertSP = custom.SelfdriveStateSP.AudibleAlert
 
@@ -95,7 +116,8 @@ sound_list: dict[int, tuple[str, int | None, float]] = {
   AudibleAlert.preAlert: ("pre_alert.wav", 1, MAX_VOLUME),
 
   AudibleAlert.warningSoft: ("critical.wav", None, MAX_VOLUME),
-  AudibleAlert.warningImmediate: ("dm_critical.wav", None, MAX_VOLUME),
+  AudibleAlert.warningImmediateSystem: ("critical.wav", None, MAX_VOLUME),
+  AudibleAlert.warningImmediateUser: ("dm_critical.wav", None, MAX_VOLUME),
 
   **sound_list_sp,
 }
@@ -109,6 +131,10 @@ def _soft_limit(x: np.ndarray) -> np.ndarray:
   head = 1.0 - BSM_MIX_KNEE
   y[m] = np.sign(x[m]) * (BSM_MIX_KNEE + head * np.tanh((a[m] - BSM_MIX_KNEE) / head))
   return y
+
+# sunnypilot: immediate warnings ramp up in volume, without upstream's switch to a max sound
+RAMP_ALERTS = (AudibleAlert.warningImmediateSystem, AudibleAlert.warningImmediateUser)
+
 
 def check_selfdrive_timeout_alert(sm):
   ss_missing = time.monotonic() - sm.recv_time['selfdriveState']
@@ -153,8 +179,11 @@ class Soundd(QuietMode):
     self.bsm_voice_prev_right = False
 
     self._ao_alert_enabled = True
+    self._ao_overtake_enabled = False
     self._ao_prev_lc_state = int(log.LaneChangeState.off)
     self._ao_voice_next_allowed = 0.0
+    # [AO_SOURCE_20261204] monotonic ts of the last AOVoiceRequest consumed
+    self._ao_voice_last_req_t = 0.0
 
   def load_sounds(self):
     self.loaded_sounds: dict[int, np.ndarray] = {}
@@ -207,6 +236,8 @@ class Soundd(QuietMode):
       float(read_param_int(BSM_VOICE_INTERVAL_PARAM, int(BSM_VOICE_DEFAULT_INTERVAL_S))),
     )
     self._ao_alert_enabled = read_param_int(AO_ALERT_ENABLE_PARAM, 1) != 0
+    # [AO_SOURCE_20261204] default 0: an unset/absent param never voices anything
+    self._ao_overtake_enabled = read_param_int(AO_OVERTAKE_ENABLE_PARAM, 0) != 0
     self.bsm_voice_volume = float(np.clip(
       read_param_int(BSM_VOICE_VOLUME_PARAM, BSM_VOICE_DEFAULT_VOLUME_PCT) / 100.0, 0.0, 1.0,
     ))
@@ -250,38 +281,47 @@ class Soundd(QuietMode):
     return True
 
   def _update_ao_maneuver_voice(self, sm, now: float) -> None:
-    """Play a direction prompt at the auto-overtake *intent* stage.
+    """Voice the auto-overtake intent - only for a request the AO module raised.
 
-    Mirrors openpilot-lz@ford: modelV2.meta.laneChangeState off ->
-    preLaneChange, with no real blinker (auto lane changes inject a virtual
-    one via _AutoBlinkerProxy, so carState stays clean). Gives the driver
-    the full AutoOvertakeConfirmSec (3s) of lead time before steering.
+    [AO_SOURCE_20261204] The previous implementation inferred intent from
+    modelV2.meta.laneChangeState going off -> preLaneChange with no physical
+    blinker. That state is not AO-specific: AA avoidance and ordinary automatic
+    lane changes raise it too. On the real C3X message stream it voiced
+    "auto overtake" with AutoOvertakeEnabled=0 and no AO request at all.
+
+    The AO module now publishes its own direction to AOVoiceRequest; nothing
+    else is accepted as a source.
     """
-    if not self._ao_alert_enabled:
-      self._ao_prev_lc_state = int(log.LaneChangeState.off)
+    if not (self._ao_alert_enabled and self._ao_overtake_enabled):
       return
     try:
-      if not sm.valid.get("modelV2", False) or not sm.alive.get("carState", False):
+      raw = read_param_direct(AO_VOICE_REQUEST_PARAM)
+      if not raw:
         return
+      dir_s, ts_s = raw.split(",", 1)
+      req_dir = int(float(dir_s))
+      req_t = float(ts_s)
+    except (ValueError, TypeError):
+      return
+    if req_t <= self._ao_voice_last_req_t:
+      return
+    self._ao_voice_last_req_t = req_t
+    # a cue that missed its window must not be played late
+    if (now - req_t) > AO_VOICE_REQUEST_MAX_AGE_S:
+      return
+    if req_dir not in (int(log.LaneChangeDirection.left), int(log.LaneChangeDirection.right)):
+      return
+    try:
       if not bool(getattr(sm["selfdriveState"], "enabled", False)):
-        self._ao_prev_lc_state = int(log.LaneChangeState.off)
         return
-      meta = sm["modelV2"].meta
-      lc_state = int(getattr(meta, "laneChangeState", log.LaneChangeState.off))
-      lc_dir = int(getattr(meta, "laneChangeDirection", log.LaneChangeDirection.none))
-      cs = sm["carState"]
-      manual_blinker = bool(getattr(cs, "leftBlinker", False)) != bool(getattr(cs, "rightBlinker", False))
-      pre_started = (self._ao_prev_lc_state == int(log.LaneChangeState.off)
-                     and lc_state == int(log.LaneChangeState.preLaneChange))
-      if (pre_started and not manual_blinker
-          and lc_dir in (int(log.LaneChangeDirection.left), int(log.LaneChangeDirection.right))
-          and now >= self._ao_voice_next_allowed):
-        side = "left" if lc_dir == int(log.LaneChangeDirection.left) else "right"
-        if self._start_ao_maneuver_voice(side, now):
-          self._ao_voice_next_allowed = now + AO_MANEUVER_VOICE_MIN_INTERVAL_S
-      self._ao_prev_lc_state = lc_state
     except Exception:
-      pass
+      return
+    side = "left" if req_dir == int(log.LaneChangeDirection.left) else "right"
+    if self._start_ao_maneuver_voice(side, now):
+      # [AO_SOURCE_20261204] Ack the exact request we voiced. modeld only lets
+      # the manoeuvre confirm once this lands, so a prompt that never actually
+      # played cannot be followed by a silent lane change.
+      write_param_direct(AO_VOICE_ACK_PARAM, f"{req_t:.3f}")
 
   def _bsm_voice_can_start(self, now: float) -> bool:
     return (self.bsm_voice_enabled
@@ -412,7 +452,7 @@ class Soundd(QuietMode):
       return
     self.pending_stop = False
     if self.current_alert != new_alert and (new_alert != AudibleAlert.none or current_alert_played_once):
-      if new_alert == AudibleAlert.warningImmediate:
+      if new_alert in RAMP_ALERTS:
         self.ramp_start_volume = self.current_volume
         self.ramp_start_time = time.monotonic()
       self.current_alert = new_alert
@@ -423,7 +463,7 @@ class Soundd(QuietMode):
       new_alert = sm['selfdriveState'].alertSound.raw
       self.update_alert(new_alert)
     elif check_selfdrive_timeout_alert(sm):
-      self.update_alert(AudibleAlert.warningImmediate)
+      self.update_alert(AudibleAlert.warningImmediateSystem)
       self.selfdrive_timeout_alert = True
     elif self.selfdrive_timeout_alert:
       self.update_alert(AudibleAlert.none)
@@ -470,8 +510,8 @@ class Soundd(QuietMode):
 
         self.get_audible_alert(sm)
 
-        # Ramp up immediate warning sound over 4s
-        if self.current_alert == AudibleAlert.warningImmediate:
+        # Ramp up immediate warning sounds over 4s
+        if self.current_alert in RAMP_ALERTS:
           elapsed = time.monotonic() - self.ramp_start_time
           ramp_vol = float(np.interp(elapsed, [0, ALERT_RAMP_TIME], [self.ramp_start_volume, MAX_VOLUME]))
           self.current_volume = max(self.current_volume, ramp_vol)

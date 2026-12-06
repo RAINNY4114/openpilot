@@ -11,12 +11,17 @@ from openpilot.common.constants import CV
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 
-OVERTAKE_MIN_SPEED_CAP_MS = 90.0 * CV.KPH_TO_MS
+# [SPEED_FOLLOW_20261204] Floor and cap were both 90 km/h, so _overtake_min_speed()
+# collapsed to a constant 90 no matter what the Lincoln page was set to: a 70 km/h
+# cruise could never satisfy the gate, and the selected speed had no influence at
+# all. Follow the driver's setting instead, clamped to a sane operating band, so
+# the overtake speed stays bounded by what was chosen in the UI.
+OVERTAKE_MIN_SPEED_FLOOR_MS = 45.0 * CV.KPH_TO_MS
 
-OVERTAKE_MIN_SPEED_FLOOR_MS = 90.0 * CV.KPH_TO_MS
+OVERTAKE_MIN_SPEED_CAP_MS = 130.0 * CV.KPH_TO_MS
 
-OVERTAKE_MIN_SPEED = OVERTAKE_MIN_SPEED_CAP_MS
-OVERTAKE_MIN_CRUISE_SPEED = OVERTAKE_MIN_SPEED_CAP_MS
+OVERTAKE_MIN_SPEED = OVERTAKE_MIN_SPEED_FLOOR_MS
+OVERTAKE_MIN_CRUISE_SPEED = OVERTAKE_MIN_SPEED_FLOOR_MS
 
 OVERTAKE_SPEED_DELTA = 1.0 * CV.KPH_TO_MS
 

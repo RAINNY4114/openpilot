@@ -288,6 +288,11 @@ class LidarLatch:
 
 class BridgeOut(NamedTuple):
   direction: int
+  # [AO_SOURCE_20261204] AO-only direction. `direction` above keeps the existing
+  # AA-first control semantics, so it can carry an avoidance direction; the voice
+  # prompt must never treat that as an auto-overtake request. This field is the
+  # single source of truth for "the AO module itself asked for this side".
+  ao_direction: int
   brake_req: float
   confirm_delay_sec: float
   ao_state: dict
@@ -338,12 +343,22 @@ class AoAaBridge:
     bits = decode_navi(sm)
     self.lidar.update(bits)
     navi_online = bool(bits.seen)
-    lidar_avail_l = True if navi_online else None
-    lidar_avail_r = True if navi_online else None
-    lidar_valid_l = True if navi_online else None
-    lidar_valid_r = True if navi_online else None
-    lidar_age_l = 0.0 if navi_online else None
-    lidar_age_r = 0.0 if navi_online else None
+    # [LIDAR_AGE_20261204] A live navi heartbeat only proves the publisher is up,
+    # not that the lidar measurement behind these bits is fresh. Report the real
+    # message age (monotonic clock, same domain as logMonoTime) instead of 0.0;
+    # if the age cannot be established, report None so it is never read as fresh.
+    lidar_age = None
+    if navi_online:
+      try:
+        lidar_age = max(0.0, time.monotonic() - sm.logMonoTime['amapNavi'] / 1e9)
+      except Exception:
+        lidar_age = None
+    lidar_avail_l = True if lidar_age is not None else None
+    lidar_avail_r = True if lidar_age is not None else None
+    lidar_valid_l = True if lidar_age is not None else None
+    lidar_valid_r = True if lidar_age is not None else None
+    lidar_age_l = lidar_age
+    lidar_age_r = lidar_age
     lidar_obs_l = bool(bits.left_lidar_obstacle) if navi_online else None
     lidar_obs_r = bool(bits.right_lidar_obstacle) if navi_online else None
     lidar_free_l = (not bits.left_lidar_obstacle) if navi_online else None
@@ -390,6 +405,7 @@ class AoAaBridge:
     confirm = AA_CONFIRM_DELAY_SEC if aa_dir != LaneChangeDirection.none else float(ao_cfg["confirm_delay_sec"])
     return BridgeOut(
       direction=direction,
+      ao_direction=ao_dir,
       brake_req=brake,
       confirm_delay_sec=float(confirm),
       ao_state=self.ao.get_state(),
@@ -483,12 +499,15 @@ class AoAaBridge:
         right_lidar_obstacle=r_obs,
         left_lidar_free=l_free,
         right_lidar_free=r_free,
-        # [GATE_DATA_20261125] side/rear clearance: each sensor gates ONLY when it has live data.
-        # MR76 (decoded by mr76d from 0x60a/0x60b) hard-vetoes when fresh;
-        # no data -> ignored (never blocks). Lidar comes from carrot amapNavi;
-        # BSM includes OEM leadLeft/leadRight via effective_bsm().
-        require_aux_sensors_mr76=bool(mr76_fresh),
-        require_aux_sensors_lidar=bool(bits.seen),
+        # [GATE_STRICT_20261204] Missing evidence must never read as "clear".
+        # The previous form tied the requirement to freshness itself
+        # (require_aux_sensors_mr76=bool(mr76_fresh)): the moment MR76 went stale
+        # the sensor silently stopped being required, so a dead radar turned into
+        # a free pass. Same for lidar, where a live navi heartbeat was treated as
+        # proof of a fresh lidar measurement. Both are now unconditionally
+        # required; absent/stale input vetoes the request and reports why.
+        require_aux_sensors_mr76=True,
+        require_aux_sensors_lidar=True,
       )
 
       st = self.ao.get_state()

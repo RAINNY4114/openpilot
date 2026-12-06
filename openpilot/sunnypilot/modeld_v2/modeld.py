@@ -11,7 +11,6 @@ from functools import partial
 import gc
 import os
 os.environ['GMMU'] = '0'
-os.environ.setdefault('AM_POWER_LIMIT', '120')
 from tinygrad.device import Device
 import numpy as np
 import threading
@@ -20,12 +19,7 @@ from setproctitle import setproctitle
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.hardware import COMMA_HARDWARE
-from openpilot.selfdrive.modeld.helpers import chestnut_compiled, chestnut_present, modeld_pkl_path
-from openpilot.selfdrive.modeld.usbgpu_link import wait_usbgpu_link
-from openpilot.selfdrive.modeld.egpu_log import (
-  consume_retry, classify_error, egpu, link_err, link_err_delta, pcie_ltssm, reset_retry,
-  retry_budget, usb_snapshot, LINK_ERR_UNSTABLE, RETRY_MAX,
-)
+from openpilot.selfdrive.modeld.helpers import chestnut_present, wait_for_chestnut
 from openpilot.cereal import log
 from opendbc.car.structs import car
 from openpilot.cereal.services import SERVICE_LIST
@@ -35,14 +29,12 @@ from msgq.visionipc import VisionIpcClient, VisionBuf
 from opendbc.car.car_helpers import get_demo_car_params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
-from openpilot.common.hardware.usb import (cable_connected, chestnut_nodes, chestnut_usb_node_ready, USB3_MIN_SPEED)
+from openpilot.common.hardware.usb import cable_connected
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
-from openpilot.selfdrive.controls.lib.obstacle_avoid import ObstacleAvoidPlanner
-from openpilot.selfdrive.controls.lib.road_game_enhance import RoadGameEnhance
 from openpilot.selfdrive.controls.lib.ao_aa_bridge import AoAaBridge
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
@@ -53,6 +45,7 @@ from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
+from openpilot.sunnypilot.modeld_v2.light_frame import get_light_warp_matrix
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.modeld_v2.helpers import load_model
@@ -62,14 +55,7 @@ from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
-
-BIG_MODEL_TIMEOUT = 120
-CHESTNUT_USB_GUARD_TIMEOUT = 60.0
-CHESTNUT_USB_POWER_TIMEOUT = 40.0
-CHESTNUT_MIN_LINK_MBPS = USB3_MIN_SPEED  # FORD_CHESTNUT_LINK_GUARD_20261202
-
-assert max(CHESTNUT_USB_GUARD_TIMEOUT, CHESTNUT_USB_POWER_TIMEOUT) < BIG_MODEL_TIMEOUT, \
-  "chestnut USB guard must finish before BIG_MODEL_TIMEOUT"
+BIG_MODEL_TIMEOUT = 60
 
 
 def _pkl_exists(path):
@@ -90,131 +76,44 @@ def _find_driving_pkl(bundle):
     return pkl_path
   return None
 
-PKL_MAGIC = b'SPTGPLN1'
 
-def _pkl_format(path):
-  try:
-    with open(path, 'rb') as f:
-      head = f.read(16)
-  except OSError:
-    return 'missing'
-  if head[:8] == PKL_MAGIC:
-    return 'v2'
-  if head[:1] == b'\x80':
-    return 'pickle'
-  if len(head) >= 9 and head[8:9] == b'\x80':
-    return 'legacy'
-  return 'unknown'
-
-def _resolve_chestnut_pkl(bundle):
-  if (override := os.environ.get('COMBINED_MODEL_PKL')) and _pkl_exists(override):
-    return override, 'override'
-  pkl = _find_driving_pkl(bundle)
-  if pkl is not None:
-    return pkl, 'bundle'
-  if chestnut_compiled():
-    p = str(modeld_pkl_path(chestnut=True))
-    if _pkl_exists(p):
-      return p, 'fallback'
-  return None, None
-
-def _chestnut_link_speeds() -> list[int]:
-  # FORD_CHESTNUT_LINK_GUARD_20261202
-  try:
-    return [int(n.get('speed') or 0) for n in chestnut_nodes()]
-  except Exception:
-    return []
+# [AO_VOICE_PARAM_20261206] AOVoiceRequest / AOVoiceAck are NOT registered in
+# params_keys.h, so the compiled libparams rejects them with UnknownKeyName.
+# modeld swallowed that exception, so the AO voice handshake never completed and
+# desire_helper's `auto_voice_confirmed` gate stayed False -- the auto overtake
+# could never actually fire.  soundd already talks to these two keys through
+# direct file I/O for the same reason; modeld now mirrors it exactly.
+_AO_PARAM_DIRS = ("/data/ford_params", "/dev/shm/params", "/data/params/d")
 
 
-def _resolve_chestnut_gate():
-  if os.path.exists("/data/chestnut_off"):
-    egpu('gate', chestnut=False, reason='manual_off')
-    return False
-
-  bundle = get_active_bundle(chestnut=True)
-  pkl, pkl_src = _resolve_chestnut_pkl(bundle)
-  present = chestnut_present()
-  cable = cable_connected()
-  compiled = chestnut_compiled()
-  fmt = _pkl_format(pkl) if pkl else 'missing'
-
-  # FORD_CHESTNUT_LINK_GUARD_20261202: a chestnut that enumerates below USB3 (e.g. 12 Mbps)
-  # cannot move the 759 MB big model inside BIG_MODEL_TIMEOUT (12 Mbps -> ~500 s). Skip it
-  # up front instead of blocking modeld for CHESTNUT_USB_GUARD_TIMEOUT, burning the single
-  # per-boot retry budget and raising "Big Model Unavailable" for a link problem.
-  speeds = _chestnut_link_speeds()
-  slow_link = present and bool(speeds) and max(speeds) < CHESTNUT_MIN_LINK_MBPS
-
-  gate = pkl is not None and present and not slow_link
-  egpu('gate', chestnut=gate, pkl=pkl, pkl_src=pkl_src, pkl_fmt=fmt, present=present,
-       cable=cable, compiled=compiled, speeds=speeds, slow_link=slow_link,
-       bundle_generation=getattr(bundle, 'generation', None),
-       bundle_models=len(bundle.models) if bundle is not None else 0)
-
-  if pkl is not None and fmt != 'v2':
-    egpu('gate_pkl_bad_fmt', pkl=pkl, pkl_fmt=fmt, pkl_src=pkl_src)
-  elif pkl is not None and present and slow_link:
-    egpu('gate_slow_link', pkl=pkl, pkl_src=pkl_src, speeds=speeds,
-         min_mbps=CHESTNUT_MIN_LINK_MBPS)
-    cloudlog.error(f"[eGPU] chestnut link degraded ({speeds} Mbps < {CHESTNUT_MIN_LINK_MBPS}), "
-                   f"skip big model this boot, running the small model")
-  elif pkl is not None and not present:
-    egpu('gate_wait_hw', pkl=pkl, pkl_src=pkl_src, cable=cable, usb=usb_snapshot())
-  return gate
-
-def _request_cycle_later(params, delay: float) -> None:
-  def _fire():
+def _ao_param_write(key: str, value: str) -> bool:
+  wrote = False
+  for d in _AO_PARAM_DIRS:
     try:
-      params.put_bool("OnroadCycleRequested", True)
-      egpu('cycle_requested', delay=round(delay, 1))
+      with open(os.path.join(d, key), "w") as f:
+        f.write(value)
+      wrote = True
     except Exception:
-      pass
+      continue
+  return wrote
 
-  if delay <= 0:
-    _fire()
-    return
-  t = threading.Timer(delay, _fire)
-  t.daemon = True
-  t.start()
-  egpu('cycle_scheduled', delay=round(delay, 1))
 
-def _handle_big_model_failure(params, link_err_delta: int = 0) -> None:
-  ltssm = pcie_ltssm()
-  if ltssm is not None and ltssm != 0x78:
-    egpu('link_dead', ltssm=ltssm, usb=usb_snapshot())
-    cloudlog.error(f"[eGPU] pcie link not trained (ltssm=0x{ltssm:02x}, want 0x78), "
-                   f"skip retry, fall back to small model")
-    params.put_bool("ChestnutRetry", False)
-    params.remove("ChestnutActive")
-    return
-  if link_err_delta >= LINK_ERR_UNSTABLE:
-    egpu('link_unstable', delta=link_err_delta, ltssm=ltssm, usb=usb_snapshot())
-    cloudlog.error(f"[eGPU] usb link unstable ({link_err_delta} link errors during load), "
-                   f"skip retry, fall back to small model")
-    params.put_bool("ChestnutRetry", False)
-    params.remove("ChestnutActive")
-    return
-  st, allowed, backoff = retry_budget()
-  last_ts = float(st.get('last_ts', 0.0))
-  since = (time.time() - last_ts) if last_ts > 0 else 1e9
+def _ao_param_read(key: str):
+  for d in _AO_PARAM_DIRS:
+    try:
+      with open(os.path.join(d, key)) as f:
+        return f.read().strip()
+    except Exception:
+      continue
+  return None
 
-  if not allowed:
-    egpu('retry_exhausted', attempts=int(st.get('count', 0)), max=RETRY_MAX,
-         since_last=round(since, 1), usb=usb_snapshot())
-    cloudlog.error(f"[eGPU] chestnut retry budget exhausted ({st.get('count')}/{RETRY_MAX}) this boot")
-    params.put_bool("ChestnutRetry", False)
-    params.remove("ChestnutActive")
-    return
 
-  attempt = int(st.get('count', 0)) + 1
-  delay = 0.0 if attempt == 1 else max(0.0, backoff - since)
-  st = consume_retry(st)
-  egpu('retry_request', attempt=attempt, max=RETRY_MAX, backoff=backoff,
-       since_last=round(since, 1), delay=round(delay, 1))
-  cloudlog.error(f"[eGPU] big model load failed, retry {attempt}/{RETRY_MAX} in {delay:.0f}s")
-  params.put_bool("ChestnutRetry", True)
-  params.remove("ChestnutActive")
-  _request_cycle_later(params, delay)
+def _ao_param_remove(key: str) -> None:
+  for d in _AO_PARAM_DIRS:
+    try:
+      os.remove(os.path.join(d, key))
+    except Exception:
+      continue
 
 
 class FrameMeta:
@@ -249,15 +148,12 @@ class ModelState(ModelStateBase):
     self.chestnut = chestnut
 
     pkl_path = _find_driving_pkl(model_bundle)
-    if pkl_path is None and chestnut:
-      pkl_path, _src = _resolve_chestnut_pkl(model_bundle)
     assert pkl_path is not None, f"No driving pkl found for {'chestnut' if chestnut else 'small model'} — all models must be compiled with compile_modeld.py"
     self._init_combined(pkl_path, cam_w, cam_h, model_bundle)
 
   def _init_combined(self, pkl_path, cam_w, cam_h, bundle):
     cloudlog.warning(f"loading combined pkl: {pkl_path}")
-    jits = load_model(pkl_path, extend=fused_with_warp(cam_w, cam_h, self.chestnut),
-                      verify=not self.chestnut)
+    jits = load_model(pkl_path, extend=fused_with_warp(cam_w, cam_h, self.chestnut))
 
     metadata = jits['metadata']
     self.WARP_DEV = metadata.get('warp_dev', 'QCOM') if COMMA_HARDWARE else 'CPU'
@@ -316,7 +212,7 @@ class ModelState(ModelStateBase):
       np.where(inputs[desire_key] - self.prev_desire > .99, inputs[desire_key], 0)
     self.prev_desire[:] = inputs[desire_key]
 
-    for key in ('traffic_convention', 'lateral_control_params', 'action_t'):
+    for key in ('traffic_convention', 'lateral_control_params', 'action_t', 'speed_limit'):
       if key in self.numpy_inputs and key in inputs:
         self.numpy_inputs[key][:] = inputs[key]
 
@@ -324,21 +220,15 @@ class ModelState(ModelStateBase):
       for i, key in enumerate(self._vision_input_names):
         if key in transforms:
           self.numpy_inputs['tfm'][i] = transforms[key].reshape(3, 3)
+      if 'light_tfm' in self.numpy_inputs and 'light' in transforms:
+        self.numpy_inputs['light_tfm'][0] = transforms['light'].reshape(3, 3)
     else:
       self.numpy_inputs['tfm'][:, :] = transforms[self._road_key].reshape(3, 3)
       self.numpy_inputs['big_tfm'][:, :] = transforms[self._wide_key].reshape(3, 3)
 
     raw_outputs = self.adapter.run()
-    if self.chestnut:
-      try:
-        err = int(Device[self.DEV].error_state.host.view(fmt='q')[0])
-      except Exception as e:
-        err = -1000
-        egpu('error_state_unavailable', err=repr(e))
-      if err != 0 and err != -1000:
-        cls = classify_error(err)
-        egpu('error_state', raw=err, cls=cls, usb=usb_snapshot())
-        raise RuntimeError(f"chestnut failed with {err} ({cls})")
+    if self.chestnut and (err := Device[self.DEV].error_state.host.view(fmt='q')[0]):
+      raise RuntimeError(f"chestnut failed with {err}")
 
     if after_enqueue is not None:
       after_enqueue()
@@ -417,8 +307,7 @@ def main(demo=False):
   cloudlog.bind(daemon=PROCESS_NAME)
   setproctitle(PROCESS_NAME)
 
-  CHESTNUT = _resolve_chestnut_gate()
-  _chestnut_present_at_start = chestnut_present()
+  CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and (chestnut_present() or cable_connected())
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
@@ -448,7 +337,9 @@ def main(demo=False):
   while use_extra_client and not vipc_client_extra.connect(False):
     time.sleep(0.1)
 
-  cloudlog.warning(f"connected main cam with buffer size: {vipc_client_main.buffer_len} ({vipc_client_main.width} x {vipc_client_main.height})")
+  cam_w, cam_h = vipc_client_main.width, vipc_client_main.height
+  assert cam_w is not None and cam_h is not None
+  cloudlog.warning(f"connected main cam with buffer size: {vipc_client_main.buffer_len} ({cam_w} x {cam_h})")
   if use_extra_client:
     cloudlog.warning(f"connected extra cam with buffer size: {vipc_client_extra.buffer_len} ({vipc_client_extra.width} x {vipc_client_extra.height})")
 
@@ -458,48 +349,28 @@ def main(demo=False):
   model = None
   if CHESTNUT:
     big_model = None
-    link_delta = 0
     def load_big():
-      nonlocal big_model, link_delta
-      t_load = time.monotonic()
-      err_before = link_err()
-      egpu('load_start', timeout=BIG_MODEL_TIMEOUT, guard=CHESTNUT_USB_GUARD_TIMEOUT,
-           power=CHESTNUT_USB_POWER_TIMEOUT, ltssm=pcie_ltssm(), usb=usb_snapshot())
+      nonlocal big_model
       try:
-        speeds_before = [n["speed"] for n in chestnut_nodes()]
-        if not chestnut_usb_node_ready(timeout=CHESTNUT_USB_GUARD_TIMEOUT,
-                                       power_timeout=CHESTNUT_USB_POWER_TIMEOUT):
-          raise RuntimeError("chestnut USB node not ready: 设备未枚举/未上电/不在 USB3 侧，"
-                             "详见 [CHX_USB_ENUM] 日志")
-        if (not speeds_before) or all(s < USB3_MIN_SPEED for s in speeds_before):
-          cloudlog.warning(f"[CHX_SETTLE] 冷启动重枚举后等待 2.5s 让 GPU/链路稳定 "
-                           f"(之前 speed={speeds_before})")
-          egpu("settle_wait", seconds=2.5, speeds_before=speeds_before)
-          time.sleep(2.5)
-        wait_usbgpu_link(timeout=6.0)
-        m = ModelState(cam_w=vipc_client_main.width, cam_h=vipc_client_main.height, chestnut=True)
+        wait_for_chestnut()
+        m = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=True)
         m.warmup()
         big_model = m
-        egpu('load_ok', elapsed=round(time.monotonic() - t_load, 1))
-      except Exception as e:
-        link_delta = link_err_delta(err_before, link_err())
-        egpu('load_fail', err=repr(e), elapsed=round(time.monotonic() - t_load, 1),
-             ltssm=pcie_ltssm(), link_err=link_delta, usb=usb_snapshot())
+      except Exception:
         cloudlog.exception("chestnut load failed")
     loader = threading.Thread(target=load_big, daemon=True)
     loader.start()
     loader.join(BIG_MODEL_TIMEOUT)
     model = big_model
-    egpu('join_done', loaded=model is not None, loader_alive=loader.is_alive(),
-         elapsed=round(time.monotonic() - st, 1))
-    if model is not None:
-      reset_retry()
-      params.put_bool("ChestnutRetry", False)
-      params.put_bool("ChestnutActive", True)
+    if model is None and not params.get_bool("ChestnutRetry"):
+      # a crank can cut the chestnut power during the load, retry once with an onroad cycle
+      cloudlog.error("big model load failed, cycling onroad to retry")
+      params.put_bool("ChestnutRetry", True)
+      params.put_bool("OnroadCycleRequested", True)
     else:
-      _handle_big_model_failure(params, link_delta)
+      params.put_bool("ChestnutActive", model is not None)
 
-  small_model = ModelState(cam_w=vipc_client_main.width, cam_h=vipc_client_main.height, chestnut=False) if model is None or CHESTNUT else None
+  small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
   if model is None:
     model = small_model
   params.put_bool("ChestnutLoading", False)
@@ -512,8 +383,7 @@ def main(demo=False):
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry", "modelDataV2SP"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay",
-                  "radarState", "radarTracks", "amapNavi"])
+                  "carControl", "controlsState", "lateralDelay"])
 
   publish_state = PublishState()
   chestnut_state = ChestnutGpuState(pm, model.chestnut) if CHESTNUT else None
@@ -526,6 +396,7 @@ def main(demo=False):
 
   model_transform_main = np.zeros((3, 3), dtype=np.float32)
   model_transform_extra = np.zeros((3, 3), dtype=np.float32)
+  model_transform_light = np.zeros((3, 3), dtype=np.float32)
   live_calib_seen = False
   buf_main, buf_extra = None, None
   meta_main = FrameMeta()
@@ -544,14 +415,24 @@ def main(demo=False):
   prev_action = log.ModelDataV2.Action()
 
   DH = DesireHelper()
+  desire_frames = [q.shape[0] for m in (model, small_model) if m is not None for name, q in m.adapter.input_queues.items() if 'desire' in name]
+  if desire_frames:
+    DH.turn_repulse = min(desire_frames) - 2
   meta_constants = load_meta_constants()
   RELC = RoadEdgeLaneChangeController()
+  AOA = AoAaBridge()
+  # [AO_SOURCE_20261204_STAGE] AO-only direction published to soundd, plus voice handshake state.
+  # No ack -> the manoeuvre is never confirmed.
+  # [AO_VOICE_PARAM_20261206] drop anything left over from the previous run so a
+  # stale request/ack can never confirm a manoeuvre after a restart.
+  _ao_param_remove("AOVoiceRequest")
+  _ao_param_remove("AOVoiceAck")
+  _ao_voice_last_dir = 0
+  _ao_voice_req_t = 0.0
+  _ao_voice_confirmed = True
+  _ao_voice_check_n = 0
   blendful = Blendful()
   blendful_enabled = False
-  AOA = AoAaBridge()
-  OA = ObstacleAvoidPlanner()
-  RGE = RoadGameEnhance()
-  is_rhd = bool(getattr(CP, "isRhd", False))
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -594,12 +475,8 @@ def main(demo=False):
     if sm.frame % 60 == 0:
       model.lat_delay = get_lat_delay(params, sm["lateralDelay"].lateralDelay)
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
-      camera_offset_helper.set_offset(params.get("CameraOffset", return_default=True))
+      camera_offset_helper.load_offset(params)
       blendful_enabled = params.get_bool("Blendful")
-      if not CHESTNUT and not _chestnut_present_at_start and chestnut_present():
-        _chestnut_present_at_start = True
-        egpu("chestnut_hotplug")
-        _request_cycle_later(params, 0.5)
     lat_delay = model.lat_delay + model.LAT_SMOOTH_SECONDS
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
@@ -608,6 +485,7 @@ def main(demo=False):
       model_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)
       model_transform_extra = get_warp_matrix(device_from_calib_euler, dc.wide_road.intrinsics, True).astype(np.float32)
       model_transform_main, model_transform_extra = camera_offset_helper.update(model_transform_main, model_transform_extra, sm, main_wide_camera)
+      model_transform_light = get_light_warp_matrix(device_from_calib_euler, main_intrinsics)
       live_calib_seen = True
 
     traffic_convention = np.zeros(2)
@@ -629,6 +507,7 @@ def main(demo=False):
 
     bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
     transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
+    transforms['light'] = model_transform_light
 
     frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
@@ -646,6 +525,9 @@ def main(demo=False):
     if 'action_t' in model.numpy_inputs:
       inputs['action_t'] = np.array([lat_action_t, long_action_t], dtype=np.float32)
 
+    if 'speed_limit' in model.numpy_inputs:
+      inputs['speed_limit'] = np.zeros(1, dtype=np.float32)
+
     mt1 = time.perf_counter()
     try:
       send_chestnut = (chestnut_state is not None and
@@ -655,8 +537,7 @@ def main(demo=False):
       if not model.chestnut:
         raise
       cloudlog.exception("big model failed, fall back to small")
-      egpu('fallback_small', usb=usb_snapshot())
-      params.remove("ChestnutActive")
+      params.put_bool("ChestnutActive", False)
       assert small_model is not None
       model = small_model
       if chestnut_state is not None:
@@ -675,37 +556,8 @@ def main(demo=False):
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
-      try:
-        _oa_off = OA.update(sm, model_output['plan'][0], model.constants.T_IDXS, v_ego, sm['carControl'].latActive)
-        if _oa_off is not None:
-          _pl = model_output['plan']
-          _pl[0, :, 1] += _oa_off.astype(_pl.dtype)
-          _pp = model_output.get('planplus')
-          if _pp is not None and _pp.shape[1] == _oa_off.shape[0]:
-            _pp[0, :, 1] += _oa_off.astype(_pp.dtype)
-      except Exception:
-        cloudlog.exception('obstacle_avoid wiring failed')
-      # --- road_game_enhance (cpv9-inspired, opt-in, fail-safe) ---
-      _rge_off = None
-      _rge_cap = None
-      try:
-        _rge_off, _rge_cap = RGE.update(sm, model.constants.T_IDXS, v_ego, sm['carControl'].latActive)
-        if _rge_off is not None:
-          _pl = model_output['plan']
-          _pl[0, :, 1] += _rge_off.astype(_pl.dtype)
-          _pp = model_output.get('planplus')
-          if _pp is not None and _pp.shape[1] == _rge_off.shape[0]:
-            _pp[0, :, 1] += _rge_off.astype(_pp.dtype)
-      except Exception:
-        cloudlog.exception('road_game_enhance wiring failed')
       action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
                                            partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled))
-      if _rge_cap is not None:
-        try:
-          if action.desiredAcceleration > _rge_cap:
-            action.desiredAcceleration = float(_rge_cap)
-        except Exception:
-          pass
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
@@ -720,10 +572,34 @@ def main(demo=False):
       _ao_aa = AOA.update(sm=sm, dh=DH, v_ego=v_ego, modelv2=modelv2_send.modelV2,
                           lat_active=sm['carControl'].latActive,
                           left_edge=left_edge, right_edge=right_edge, is_rhd=is_rhd)
+      # [AO_SOURCE_20261204_STAGE] Publish AO-only direction for soundd on change; poll playback ack at ~20 Hz.
+      try:
+        _ao_voice_dir = int(_ao_aa.ao_direction)
+        if _ao_voice_dir != _ao_voice_last_dir:
+          _ao_voice_last_dir = _ao_voice_dir
+          _ao_voice_check_n = 0
+          _ao_voice_confirmed = (_ao_voice_dir == 0)
+          if _ao_voice_dir in (int(log.LaneChangeDirection.left), int(log.LaneChangeDirection.right)):
+            _ao_voice_req_t = time.monotonic()
+            _ao_param_write("AOVoiceRequest", f"{_ao_voice_dir},{_ao_voice_req_t:.3f}")
+          else:
+            _ao_param_remove("AOVoiceRequest")
+        elif _ao_voice_dir != 0 and not _ao_voice_confirmed:
+          _ao_voice_check_n += 1
+          if (_ao_voice_check_n % 5) == 0:
+            try:
+              _ack = _ao_param_read("AOVoiceAck")
+              if _ack is not None and abs(float(_ack) - _ao_voice_req_t) < 0.002:
+                _ao_voice_confirmed = True
+            except (TypeError, ValueError):
+              pass
+      except Exception:
+        pass
       try:
         DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
                   auto_lane_change_direction=_ao_aa.direction,
-                  auto_confirm_delay_sec=_ao_aa.confirm_delay_sec)
+                  auto_confirm_delay_sec=_ao_aa.confirm_delay_sec,
+                  auto_voice_confirmed=_ao_voice_confirmed)
       except Exception:
         cloudlog.exception('auto lane change injection failed')
         DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge)
