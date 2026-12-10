@@ -38,6 +38,7 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.ao_aa_bridge import AoAaBridge
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
+from openpilot.selfdrive.modeld.egpu_telemetry import Sampler
 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
@@ -56,6 +57,47 @@ from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeC
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
+
+# [EGPU_RECOVER_20261208] A bulk transfer that outlives libusb's 1 s timeout writes its negative
+# code into tinygrad's link error word, and every submission after that reads the word back and
+# raises: one hiccup used to cost the whole drive, because the only thing that clears the word is
+# `_collect_interrupts(reset=True)` (MEC + SDMA re-init, error word cleared, usb_reset) and that
+# only runs off the signal-wait timeout path, which a bulk timeout never takes. The reset is a pile
+# of register writes over the same link, so it is NOT attempted in the failure path: the small model
+# takes over at once, and the card is revived later, at a standstill, where a slow register write
+# cannot touch the driving loop.
+EGPU_RESETS_PER_DRIVE = 3
+EGPU_RETRY_GAP = 120.0        # seconds between revival attempts, so a hard failure cannot loop
+EGPU_STANDSTILL_V = 0.1       # m/s, below this the reset may block as long as it likes
+EGPU_SLOW_FRAME = 0.25        # s, an inference this slow over USB is the warning before a timeout
+
+
+def reset_egpu(device: str = "AMD") -> bool:
+  """Reset the card's rings and clear the sticky link error word. True when it came back clean."""
+  try:
+    from tinygrad.device import Device
+    dev = Device[device]
+    dev.iface._collect_interrupts(reset=True)
+    err = dev.error_state.host.view(fmt='q')[0]
+    if err:
+      cloudlog.error(f"egpu: link error word still {err} after a reset")
+      return False
+    return True
+  except Exception:
+    cloudlog.exception("egpu: link reset failed")
+    return False
+
+
+def log_egpu_death(sampler, frames: int, elapsed: float) -> None:
+  """The one line that separates a thermal death from a link death: temperature, fan and clocks at
+  the moment the card stopped answering. Only reached on the failure path."""
+  detail = None
+  if sampler is not None:
+    try:
+      detail = sampler.detail()
+    except Exception:
+      detail = None
+  cloudlog.error(f"egpu: big model died after {frames} frames / {elapsed:.0f} s, SMU {detail}")
 
 
 def _pkl_exists(path):
@@ -301,6 +343,90 @@ class ModelState(ModelStateBase):
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
 
 
+# [EGPU_LOAD_20261210] A failed big-model load used to cost a full onroad cycle, and the cycle
+# always landed mid-drive. Two reasons:
+#   * the loader thread keeps running after it has already failed -- tinygrad's teardown blocks
+#     on the dead link -- so `loader.join(BIG_MODEL_TIMEOUT)` burned the full 60 s and the
+#     "cycle onroad to retry" fired about a minute in, right after the driver engaged;
+#   * cycling cannot fix a dead USB link. On the 2026-12-09 drive both attempts failed
+#     (`AMD failed with -7` = libusb timeout, then `libusb_get_string_descriptor_ascii:
+#     Operation timed out`), so the only thing the cycle accomplished was dropping cruise.
+# Now: fast-fail the join, retry once IN PROCESS when the error is not a link death, and
+# otherwise fall back to the small model for the rest of the drive without ever cycling.
+_EGPU_LINK_DEAD = ('libusb', 'no pcie', 'No interface for AMD', 'Operation timed out',
+                   'failed with -', 'did not enumerate')
+_EGPU_RETRY_GAP_S = 3.0
+
+
+def _egpu_link_dead(err: BaseException | None) -> bool:
+  if err is None:
+    return False
+  s = f"{type(err).__name__}: {err}"
+  return any(k in s for k in _EGPU_LINK_DEAD)
+
+
+def _egpu_diag(event: str, **fields) -> None:
+  """Best-effort diagnostic record; never let logging break the model load."""
+  try:
+    from openpilot.selfdrive.modeld.egpu_log import egpu, usb_snapshot
+    egpu(event, usb=usb_snapshot(), **fields)
+  except Exception:
+    pass
+
+
+def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT):
+  """Load the chestnut model, or return None. Never raises, never requests an onroad cycle."""
+  slot: dict = {"model": None, "err": None, "done": threading.Event()}
+
+  def _load() -> None:
+    try:
+      wait_for_chestnut()
+      m = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=True)
+      m.warmup()
+    except BaseException as e:  # ExceptionGroup included; the small model must still start
+      slot["err"] = e
+      # Report BEFORE logging: cloudlog's traceback formatting and tinygrad's teardown both
+      # touch the dead link and can block for tens of seconds, which is what made the old
+      # join() sit out the whole BIG_MODEL_TIMEOUT.
+      slot["done"].set()
+      cloudlog.exception("chestnut load failed")
+      return
+    slot["model"] = m
+    slot["done"].set()
+
+  def _attempt(deadline: float):
+    slot["model"], slot["err"] = None, None
+    slot["done"].clear()
+    threading.Thread(target=_load, daemon=True).start()
+    # Return as soon as the loader reports a result. The old code joined for the full timeout,
+    # which on a dead link meant waiting out a thread stuck in tinygrad's teardown.
+    while not slot["done"].is_set() and time.monotonic() < deadline:
+      time.sleep(0.05)
+    return slot["model"], slot["err"]
+
+  st = time.monotonic()
+  _egpu_diag("load_start", timeout=timeout)
+  model, err = _attempt(st + timeout)
+  if model is None and not _egpu_link_dead(err):
+    # A crank can brown the dock out without killing the link, and that one is worth retrying.
+    cloudlog.error(f"egpu: big model load failed ({err!r}) after {time.monotonic() - st:.1f}s, "
+                   f"retrying once in-process")
+    _egpu_diag("load_fail", err=repr(err), elapsed=round(time.monotonic() - st, 1),
+               link_dead=False, retry=True)
+    time.sleep(_EGPU_RETRY_GAP_S)
+    model, err = _attempt(time.monotonic() + timeout)
+  if model is None:
+    dead = _egpu_link_dead(err)
+    cloudlog.error(f"egpu: no big model this drive after {time.monotonic() - st:.1f}s "
+                   f"({'link dead' if dead else 'load failed'}): {err!r}; "
+                   f"small model takes over, no onroad cycle")
+    _egpu_diag("load_fail", err=repr(err), elapsed=round(time.monotonic() - st, 1),
+               link_dead=dead, retry=False)
+  else:
+    _egpu_diag("load_ok", elapsed=round(time.monotonic() - st, 1))
+  return model
+
+
 def main(demo=False):
   cloudlog.warning("modeld init")
 
@@ -348,27 +474,8 @@ def main(demo=False):
 
   model = None
   if CHESTNUT:
-    big_model = None
-    def load_big():
-      nonlocal big_model
-      try:
-        wait_for_chestnut()
-        m = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=True)
-        m.warmup()
-        big_model = m
-      except Exception:
-        cloudlog.exception("chestnut load failed")
-    loader = threading.Thread(target=load_big, daemon=True)
-    loader.start()
-    loader.join(BIG_MODEL_TIMEOUT)
-    model = big_model
-    if model is None and not params.get_bool("ChestnutRetry"):
-      # a crank can cut the chestnut power during the load, retry once with an onroad cycle
-      cloudlog.error("big model load failed, cycling onroad to retry")
-      params.put_bool("ChestnutRetry", True)
-      params.put_bool("OnroadCycleRequested", True)
-    else:
-      params.put_bool("ChestnutActive", model is not None)
+    model = load_big_model(cam_w, cam_h)
+    params.put_bool("ChestnutActive", model is not None)
 
   small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
   if model is None:
@@ -387,6 +494,20 @@ def main(demo=False):
 
   publish_state = PublishState()
   chestnut_state = ChestnutGpuState(pm, model.chestnut) if CHESTNUT else None
+
+  # [EGPU_TELEMETRY_20261208] Only the process that owns the USB GPU can read the SMU metrics table,
+  # so the sidebar's power/temperature line is fed from here instead of from the UI.
+  egpu_sampler = Sampler("AMD") if (CHESTNUT and model.chestnut) else None
+
+  # [EGPU_RECOVER_20261208] the big model kept around after a fallback so it can be switched back to
+  big_model = model if model.chestnut else None
+  big_frames = 0
+  big_start = time.monotonic()
+  egpu_resets_left = EGPU_RESETS_PER_DRIVE
+  big_retry_pending = False
+  big_retry_at = 0.0
+  slow_frames = 0
+  slow_log_at = 0.0
 
   # setup filter to track dropped frames
   frame_dropped_filter = FirstOrderFilter(0., 10., 1. / model.constants.MODEL_FREQ)
@@ -528,6 +649,26 @@ def main(demo=False):
     if 'speed_limit' in model.numpy_inputs:
       inputs['speed_limit'] = np.zeros(1, dtype=np.float32)
 
+    # [EGPU_RECOVER_20261208] Revive the card only with the car stopped: the reset is a burst of
+    # register writes over the same USB link, and on a dead link each one waits out its own timeout.
+    # Doing that here cannot delay a frame that matters, and if it works the big model comes back
+    # on the very next frame instead of staying gone for the rest of the drive.
+    if big_retry_pending and v_ego < EGPU_STANDSTILL_V and time.monotonic() >= big_retry_at:
+      big_retry_pending = False
+      egpu_resets_left -= 1
+      if reset_egpu():
+        model = big_model
+        big_frames = 0
+        big_start = time.monotonic()
+        run_count = 0
+        if chestnut_state is not None:
+          chestnut_state.big = True
+        params.put_bool("ChestnutActive", True)
+        cloudlog.warning(f"egpu: big model is back after a link reset ({egpu_resets_left} resets left)")
+      else:
+        big_retry_at = time.monotonic() + EGPU_RETRY_GAP
+        big_retry_pending = egpu_resets_left > 0
+
     mt1 = time.perf_counter()
     try:
       send_chestnut = (chestnut_state is not None and
@@ -537,6 +678,7 @@ def main(demo=False):
       if not model.chestnut:
         raise
       cloudlog.exception("big model failed, fall back to small")
+      log_egpu_death(egpu_sampler, big_frames, time.monotonic() - big_start)
       params.put_bool("ChestnutActive", False)
       assert small_model is not None
       model = small_model
@@ -544,8 +686,31 @@ def main(demo=False):
         chestnut_state.big = False
       run_count = 0
       model_output = None
+      # the card is revived later, at a standstill, and switched back to if the reset takes
+      big_retry_at = time.monotonic() + EGPU_RETRY_GAP
+      big_retry_pending = egpu_resets_left > 0
     mt2 = time.perf_counter()
     model_execution_time = mt2 - mt1
+
+    # [EGPU_RECOVER_20261208] A stall that ends inside the transfer timeout never raises, so it is
+    # invisible in the logs; counting it is what turns "it died after eight minutes" into a curve.
+    if model.chestnut:
+      big_frames += 1
+      if model_execution_time > EGPU_SLOW_FRAME:
+        slow_frames += 1
+        if mt2 - slow_log_at > 5.0:
+          slow_log_at = mt2
+          cloudlog.warning(f"egpu: slow inference {model_execution_time * 1000:.0f} ms "
+                           f"(frame {big_frames}, {slow_frames} slow so far)")
+
+    # [EGPU_TELEMETRY_20261208] Sampled on this thread, right after the run returned: a second
+    # thread poking the SMU would race tinygrad's own USB transfers. Self rate-limited to 5 s.
+    if egpu_sampler is not None and model.chestnut:
+      try:
+        egpu_sampler.sample()
+      except Exception:
+        cloudlog.exception("egpu telemetry failed, disabling for this drive")
+        egpu_sampler = None
 
     if model_output is not None:
       modelv2_send = messaging.new_message('modelV2')

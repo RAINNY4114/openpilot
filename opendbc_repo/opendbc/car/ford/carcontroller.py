@@ -8,6 +8,7 @@ from opendbc.car.ford.values import CarControllerParams, FordFlags, CAR
 from opendbc.car.interfaces import CarControllerBase, V_CRUISE_MAX
 from opendbc.sunnypilot.car.ford.icbm import IntelligentCruiseButtonManagementInterface
 from opendbc.sunnypilot.car.ford.lane_center_trim import LaneCenterTrim
+from opendbc.sunnypilot.car.ford.lat_pipeline import BendState, InsetTrim
 
 try:
   from openpilot.cereal import messaging as _cereal_messaging
@@ -50,10 +51,22 @@ _DT_MDL = 0.05
 _VLT_T_EXTRA_MAX = 0.05
 _VLT_V_LOW_MS = 25.0 * 0.44704
 _VLT_V_HIGH_MS = 55.0 * 0.44704
-_VLT_KAPPA_FULL = 0.005
-_VLT_KAPPA_TAPER = 0.020
 _EXIT_BLEND_SCALE = 0.25
 _EXIT_FALLING_DK = 0.010
+# The VLT taper ramp (_VLT_KAPPA_FULL/_VLT_KAPPA_TAPER) and the inward-cut ramp
+# (_CURVE_BIAS_KREF) now live in lat_pipeline.py together with every other bend
+# threshold, so this file no longer defines any of them.
+
+# Straight-line budget for the lane-centering trim. The zero-target branch below
+# feeds c2 straight to CAN without the in-curve alpha scaling, so cap the trim
+# increment there: 0.0015 1/m is ~1.18 m/s^2 at 28 m/s, well inside the 2.8 cap.
+_LCT_STRAIGHT_CLIP = 0.0015
+
+# Lateral tick period. FordPathAngleGate.update() runs inside
+# `frame % STEER_STEP == 0`; with STEER_STEP = 5 that is 20 Hz, NOT the 100 Hz
+# that the per-tick constants used to assume.  Everything time-based is now
+# derived from this one number.
+_LAT_DT = DT_CTRL * CarControllerParams.STEER_STEP
 
 _HUMAN_TURN_ANGLE_DEG = 45.0
 _HUMAN_TURN_HOLD_S = 1.5
@@ -114,8 +127,8 @@ class FordPathAngleGate:
   def __init__(self):
     self.mode = 0
     self.gain = 1.05
-    self.enter = 1.20
-    self.exit = 0.70
+    self.enter = 0.90
+    self.exit = 0.65
     self.in_curve = False
     self.alpha = 0.0
     self.c1 = 0.0
@@ -129,13 +142,16 @@ class FordPathAngleGate:
     self.damp = 1.00
     self.humanturn_enable = True
     self.unwind_rate = 0.55
-    self.min_v = 11.0
+    self.min_v = 8.0
 
     # LaneCenterTrim (angle-mode lane centering, BluePilot bp-7.0)
-    self.lane_center_trim = LaneCenterTrim()
+    self.bend = BendState()
+    self.inset = InsetTrim()
+    self.lane_center_trim = LaneCenterTrim(self.bend)
     self.enable_lane_positioning = False
     self.lane_center_offset = 0.0
     self.lane_center_strength = 0.0
+    self.lct_straight = True
 
     self.model = None
     self.lateral_delay = 0.12
@@ -150,6 +166,7 @@ class FordPathAngleGate:
     self.dbc_sat = False
     self._unwind_latch = False
     self.dev_limited = False
+    self.trim_limited = False
     self.angle_rate_limited = False
     self.human_turn = HumanTurnDetector()
     self.human_turn_active = False
@@ -157,8 +174,11 @@ class FordPathAngleGate:
   def reload(self):
     self.mode = int(_read_param("dp_ford_angle_mode", 0, int))
     self.gain = float(np.clip(_read_param("dp_ford_angle_gain", 1.05, float), 0.5, 2.0))
-    self.enter = float(np.clip(_read_param("dp_ford_angle_enter", 1.20, float), 0.30, 3.0))
-    lo = float(np.clip(_read_param("dp_ford_angle_exit", 0.70, float), 0.10, 2.90))
+    # Defaults mirror the tuned values on the car (0.90 / 0.65 / 8.0 m/s), so losing a
+    # single param file cannot silently change the gate. They used to read
+    # 1.20 / 0.70 / 11.0 -- i.e. a deleted file moved the enter threshold by 33%.
+    self.enter = float(np.clip(_read_param("dp_ford_angle_enter", 0.90, float), 0.30, 3.0))
+    lo = float(np.clip(_read_param("dp_ford_angle_exit", 0.65, float), 0.10, 2.90))
     self.exit = min(lo, self.enter - 0.05)
     self.blend = float(np.clip(_read_param("dp_ford_angle_blend", 0.65, float), 0.0, 1.0))
     self.vlt_extra_max = float(np.clip(_read_param("dp_ford_angle_vlt", _VLT_T_EXTRA_MAX, float), 0.0, 0.20))
@@ -166,11 +186,30 @@ class FordPathAngleGate:
     self.damp = float(np.clip(_read_param("dp_ford_angle_damp", 1.00, float), 0.50, 1.25))
     self.humanturn_enable = bool(int(_read_param("dp_ford_angle_humanturn", 1, int)))
     self.unwind_rate = float(np.clip(_read_param("dp_ford_angle_unwind", 0.55, float), 0.10, 1.00))
-    self.min_v = float(np.clip(_read_param("dp_ford_angle_min_v", 11.0, float), 0.0, 20.0))
+    self.min_v = float(np.clip(_read_param("dp_ford_angle_min_v", 8.0, float), 0.0, 20.0))
     self.enable_lane_positioning = bool(int(_read_param("dp_lct_enable", 0, int)))
     self.lane_center_offset = float(np.clip(_read_param("dp_lct_offset", 0.0, float), -0.5, 0.5))
     self.lane_center_strength = float(np.clip(_read_param("dp_lct_strength", 0.0, float), 0.0, 1.0))
     self.lane_center_trim.full_mode = bool(int(_read_param("enable_lane_full_mode_ang", 1, int)))
+    self.lct_straight = bool(int(_read_param("dp_lct_straight", 1, int)))
+    # Inward-cut trim, open-loop share. Closed-loop (near-field) takes priority and
+    # fades this out by CLOSED_LOOP_YIELD, so the two can be enabled together.
+    self.inset.bias = float(np.clip(_read_param("dp_lct_curve_bias", 0.0, float), 0.0, 0.30))
+    # [FORD_LCT_NEAR_20261208] authority of the x=0 (near-field) position term inside
+    # LaneCenterTrim. 0 keeps the old far-lookahead-only behaviour, 0.5 lets the closed
+    # loop see a steady in-bend offset that the far term is blind to.
+    self.lane_center_trim.near_gain = float(np.clip(_read_param("dp_lct_near", 0.0, float), 0.0, 1.5))
+    # [FORD_LAT_INTEGRATION_20261210] seconds-based trim response. These were per-tick
+    # constants (0.4 s tau / 0.004 1/m/s roc) evaluated with a 0.01 s tick while the
+    # real tick is 0.05 s, so both were 5x slower than intended and the trim could not
+    # build up inside a bend. Declaring them in seconds makes the tuning honest.
+    self.lane_center_trim.tau_s = float(np.clip(_read_param("dp_lct_tau", 0.4, float), 0.10, 2.0))
+    self.lane_center_trim.roc_per_s = float(np.clip(_read_param("dp_lct_roc", 0.004, float), 0.0005, 0.020))
+    # Total lateral-acceleration budget for plan + trim. Below this the trim has room
+    # to work; when the planner already sits at the cap the trim is muted (by design,
+    # to stay under the ISO comfort limit) -- raise it only if bend centring goes dead
+    # at high speed on tight bends.
+    self.lane_center_trim.latacc_cap = float(np.clip(_read_param("dp_lct_latacc_cap", 2.8, float), 2.0, 4.0))
 
   def set_context(self, model, lateral_delay):
     self.model = model
@@ -221,6 +260,14 @@ class FordPathAngleGate:
   def _move(cur, target, step):
     return float(np.clip(target, cur - step, cur + step))
 
+  def _maybe_log(self, v, kappa_passthrough, lat_accel):
+    # mode=1 diagnostic hook. update() calls this whenever dp_ford_angle_mode=1,
+    # but the method was never defined, so mode=1 raised AttributeError on every
+    # 20 Hz tick and lateral control produced no output. Keep it as a cheap
+    # in-memory record (no disk I/O) so the call site stays valid and the values
+    # remain inspectable for tuning.
+    self._dbg = (float(v), float(kappa_passthrough), float(lat_accel))
+
   def _shape_kappa(self, kappa_plan: float, v: float, current_curvature):
     self.kappa_blend = kappa_plan
     self.blend_eff = 0.0
@@ -253,10 +300,10 @@ class FordPathAngleGate:
       t_base = float(np.clip(self.lateral_delay, 0.1, 0.15)) + _DT_MDL
       k_at_base = abs(float(np.interp(t_base, ModelConstants.T_IDXS, curvs)))
       entering = k_at_base > abs(kappa_plan)
-      if entering:
-        kfac = 1.0
-      else:
-        kfac = float(np.interp(abs(kappa_plan), [_VLT_KAPPA_FULL, _VLT_KAPPA_TAPER], [1.0, 0.0]))
+      # g_vlt is 1 - ramp(|k_plan|, VLT_GATE_BP): VLT holds full authority on gentle
+      # bends and hands control back to the planner as the bend tightens. Threshold
+      # now lives in lat_pipeline.py with every other bend number.
+      kfac = 1.0 if entering else self.bend.g_vlt
       sfac = float(np.interp(v, [_VLT_V_LOW_MS, _VLT_V_HIGH_MS], [1.0, 0.0]))
       self.vlt = t_base + self.vlt_extra_max * sfac * kfac
       pred = float(np.interp(self.vlt, ModelConstants.T_IDXS, curvs))
@@ -294,9 +341,13 @@ class FordPathAngleGate:
     if (self._n % 40) == 0:
       self.reload()
 
-    kappa = float(kappa)
-    kappa_passthrough = kappa
+    k_plan = float(kappa)
     v = max(float(v_ego), 1.0)
+
+    # One bend estimate per tick, shared by the VLT taper, the inward-cut trim and
+    # LaneCenterTrim. Each stage used to recompute its own from a different lookahead
+    # with a different threshold, so tuning one silently moved the others.
+    self.bend.update(k_plan, BendState.model_curvature(self.model, v), v, _LAT_DT)
 
     if self.humanturn_enable and self.mode >= 2:
       self.human_turn_active = self.human_turn.update(
@@ -307,40 +358,69 @@ class FordPathAngleGate:
 
     if not lat_active:
       self.lane_center_trim.reset()
+      self.inset.reset()
+      self.bend.reset()
       self.in_curve = False
       self.alpha = 0.0
       self.c1 = 0.0
-      self.c2 = kappa
-      self._k_last = kappa
-      self._k_plan_last = kappa
+      self.c2 = k_plan
+      self._k_last = k_plan
+      self._k_plan_last = k_plan
       self.human_turn.reset()
       self.human_turn_active = False
       self.angle_rate_limited = False
       self.dev_limited = False
+      self.trim_limited = False
       self._unwind_latch = False
-      return 0.0, kappa
+      return 0.0, k_plan
 
     if self.human_turn_active:
       self.lane_center_trim.reset()
+      self.inset.reset()
       self.in_curve = False
       self.alpha = 0.0
       self.c1 = 0.0
       self.c2 = 0.0
-      self._k_last = kappa
-      self._k_plan_last = kappa
+      self._k_last = k_plan
+      self._k_plan_last = k_plan
       self.angle_rate_limited = False
       self.dev_limited = False
+      self.trim_limited = False
       self._unwind_latch = False
       return 0.0, 0.0
 
-    kappa = self._shape_kappa(kappa, v, current_curvature)
+    # ---- Stage A: path shaping (VLT blend / lane-change gain / damping / clip) ----
+    k_path = self._shape_kappa(k_plan, v, current_curvature)
 
-    # Lane centering trim: curvature-domain nudge toward true lane-line center.
-    # Applied before c1/c2 derivation so it inherits angle-mode's downstream limiters.
-    kappa = self.lane_center_trim.update(
-      kappa, self.model, v, self.enable_lane_positioning,
+    # ---- Stage B: lane centring (closed-loop lane-line trim) ----
+    k_trim = self.lane_center_trim.update(
+      k_path, self.model, v, self.enable_lane_positioning,
       self.lane_center_offset, self.lane_center_strength,
-      bool(lat_active), bool(self.lane_change))
+      bool(lat_active), bool(self.lane_change), _LAT_DT)
+    lct_delta = k_trim - k_path
+
+    # ---- Stage C: in-bend inset (closed loop preferred, open loop fallback) ----
+    # [FORD_CURVE_BIAS_20261208] 453-route / 78k-frame world-model scan: the car sits
+    # ~45*|k| m toward the INSIDE of a bend -- 5 mm on a straight, 0.09 m at |k|=0.003,
+    # 0.21 m at |k|=0.005 -- while straight-line centring is already at 5 mm. InsetTrim
+    # ramps it with |k| so straights stay bit-identical, and fades the open-loop share
+    # out while the closed-loop near-field term is running so the two cannot stack.
+    inset_delta = self.inset.delta(k_plan, v, self.lane_center_trim.near_active)
+
+    # ---- Stage D: one deviation budget for everything the trim adds ----
+    # The trim used to be added AFTER _shape_kappa's deviation clip, so it bypassed
+    # CURVATURE_ERROR completely and could ask for more tracking error than the path
+    # stage is allowed to. Bound the increment rather than re-clipping the path, so the
+    # path stage stays bit-identical and the trim inherits the same budget.
+    trim_delta = lct_delta + inset_delta
+    if v > 9.0:
+      trim_clipped = float(np.clip(trim_delta, -CarControllerParams.CURVATURE_ERROR,
+                                   CarControllerParams.CURVATURE_ERROR))
+      self.trim_limited = bool(abs(trim_clipped - trim_delta) > 1e-9)
+      trim_delta = trim_clipped
+    else:
+      self.trim_limited = False
+    kappa = k_path + trim_delta
 
     lat_accel = abs(kappa) * v * v
 
@@ -359,12 +439,16 @@ class FordPathAngleGate:
       a_target = 1.0 if self.in_curve else 0.0
 
     if self.mode == 1:
+      # Diagnostic mode: c1 stays 0 (pure curvature output) but it must still carry VLT
+      # and the trim. It used to return kappa_passthrough, which silently dropped both,
+      # so switching to mode 1 changed lateral behaviour instead of only changing which
+      # output channel is exposed.
       self._step_alpha(a_target, kappa, v)
-      self._maybe_log(v, kappa_passthrough, lat_accel)
+      self._maybe_log(v, k_plan, lat_accel)
       self.c1 = 0.0
-      self.c2 = kappa_passthrough
-      self._k_last = kappa_passthrough
-      return 0.0, kappa_passthrough
+      self.c2 = kappa
+      self._k_last = kappa
+      return 0.0, kappa
 
     if a_target == 0.0 and self.alpha <= 1e-9:
       # 原实现直接 c1=0.0，高速残余 path angle 会瞬间跳变引起弹回。
@@ -377,7 +461,18 @@ class FordPathAngleGate:
         if v < self.min_v:
           self.c2 = self._move(self.c2, 0.0, self._curv_step(v))
         else:
-          self.c2 = self._move(self.c2, kappa_passthrough, self._curv_step(v))
+          # Straight-line path: VLT is a bend-only feature by design, so c2 tracks the
+          # planner curvature plus the trim increment, capped to a gentler budget because
+          # this path bypasses the in-curve alpha scaling. The increment is the SAME
+          # quantity the in-curve branch consumes. Previously c2 was rebuilt from
+          # kappa_passthrough (no VLT) while the increment was measured against
+          # kappa_shaped (with VLT), so the two branches disagreed about what "kappa"
+          # meant and the hand-over only looked smooth because of the rate limiter.
+          delta = inset_delta
+          if self.lct_straight and self.enable_lane_positioning:
+            delta = trim_delta
+          c2_tgt = k_plan + float(np.clip(delta, -_LCT_STRAIGHT_CLIP, _LCT_STRAIGHT_CLIP))
+          self.c2 = self._move(self.c2, c2_tgt, self._curv_step(v))
       else:
         self.c2 = kappa
       self._k_last = kappa
@@ -584,7 +679,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       send_ui = True
       self.distance_bar_frame = self.frame
 
-    if (self.frame % CarControllerParams.ACC_UI_STEP) == 0 or send_ui:
+    if (self.frame % CarControllerParams.ACC_UI_FAST_STEP) == 0 or send_ui:
       show_distance_bars = self.frame - self.distance_bar_frame < 400
       can_sends.append(fordcan.create_acc_ui_msg(self.packer, self.CAN, self.CP, main_on, CC.latActive,
                                                  fcw_alert, CS.out.cruiseState.standstill, show_distance_bars,

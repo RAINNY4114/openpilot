@@ -38,7 +38,24 @@ def wait_for_chestnut(timeout: float = 10.) -> None:
       raise TimeoutError("chestnut did not enumerate")
     time.sleep(0.1)
 
+def _is_real_pkl(path: Path) -> bool:
+  """A real artifact, not a git LFS pointer: those are ~130 bytes of text and would blow up in
+  pickle.load with a very confusing error. stat() also covers is_file() and a file that vanishes."""
+  try:
+    return path.stat().st_size > 1024
+  except OSError:
+    return False
+
+# modeld_v2 loads the big model from its own warp bundle, stock modeld from MODELS_DIR. A setup
+# counts as compiled when EITHER slot holds a real file. This tree keeps the stock big pkls as
+# LFS pointers (the partial clone has no git-lfs), so testing only MODELS_DIR reported UNCOMPILED
+# forever -- and ui_state's state machine returns UNCOMPILED before it ever looks at
+# ChestnutLoading/ChestnutActive, so a working chestnut could never show LOADING / FAILED / ACTIVE.
+_V2_MODELS_DIR = MODELS_DIR.parents[2] / 'sunnypilot' / 'modeld_v2' / 'models'
+_BIG_WARPS = ('1344x760', '1928x1208')
+
 def chestnut_compiled() -> bool:
-  path = modeld_pkl_path(chestnut=True)
-  return path.is_file() and all(
-    (MODELS_DIR / f'big_driving_warp_{size}_tinygrad.pkl').is_file() for size in ('1344x760', '1928x1208'))
+  if _is_real_pkl(modeld_pkl_path(chestnut=True)) and all(
+      _is_real_pkl(MODELS_DIR / f'big_driving_warp_{size}_tinygrad.pkl') for size in _BIG_WARPS):
+    return True
+  return all(_is_real_pkl(_V2_MODELS_DIR / f'big_driving_warp_{size}_tinygrad.pkl') for size in _BIG_WARPS)
