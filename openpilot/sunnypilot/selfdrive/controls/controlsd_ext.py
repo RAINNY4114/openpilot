@@ -19,7 +19,10 @@ from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import Bl
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 
 
-BP_PARAMS_REFRESH_PERIOD = 0.5  # seconds; upstream 7c250d77/a75ab666
+# [FORD_PARAMS_FAST_20261210] Upstream throttles this read at PARAMS_UPDATE_PERIOD
+# (3 s), so a settings change could take up to 3 s to reach control. Cache for
+# 0.5 s instead: still cheap, but changes land while the driver is looking at them.
+BP_PARAMS_REFRESH_PERIOD = 0.5  # seconds
 
 
 class ControlsExt(ModelStateBase):
@@ -31,6 +34,9 @@ class ControlsExt(ModelStateBase):
     self._bp_params_cache: dict = {}
     self._bp_params_cache_time: float = 0.0
     self.blinker_pause_lateral = BlinkerPauseLateral()
+    self.lat_active = False
+    self._lead_frame = -1
+    self._leads: tuple[dict, dict] = ({}, {})
 
     cloudlog.info("controlsd_ext is waiting for CarParamsSP")
     self.CP_SP = messaging.log_from_bytes(params.get("CarParamsSP", block=True), custom.CarParamsSP)
@@ -56,7 +62,7 @@ class ControlsExt(ModelStateBase):
     self.published_params(sm)
 
   def published_params(self, sm: messaging.SubMaster) -> dict:
-    """Read controlsd-ext settings at most twice a second (upstream 7c250d77/a75ab666)."""
+    """Read controlsd-ext settings at most twice a second."""
     now = time.monotonic()
     if self._bp_params_cache and (now - self._bp_params_cache_time) <= BP_PARAMS_REFRESH_PERIOD:
       return self._bp_params_cache
@@ -73,6 +79,10 @@ class ControlsExt(ModelStateBase):
     return self._bp_params_cache
 
   def get_lat_active(self, sm: messaging.SubMaster) -> bool:
+    self.lat_active = self._get_lat_active(sm)
+    return self.lat_active
+
+  def _get_lat_active(self, sm: messaging.SubMaster) -> bool:
     if self.blinker_pause_lateral.update(sm['carState']):
       return False
 
@@ -84,43 +94,49 @@ class ControlsExt(ModelStateBase):
     return bool(sm['selfdriveState'].active)
 
   @staticmethod
-  def get_lead_data(_lead, src: log.RadarState.LeadData) -> None:
-    _lead.dRel = src.dRel
-    _lead.yRel = src.yRel
-    _lead.vRel = src.vRel
-    _lead.aRel = src.deprecated.aRel
-    _lead.vLead = src.vLead
-    _lead.dPath = src.deprecated.dPath
-    _lead.vLat = src.deprecated.vLat
-    _lead.vLeadK = src.vLeadK
-    _lead.aLeadK = src.aLeadK
-    _lead.fcw = src.deprecated.fcw
-    _lead.status = src.present
-    _lead.aLeadTau = src.aLeadTau
-    _lead.modelProb = src.modelProb
-    _lead.radar = src.radar
-    _lead.radarTrackId = src.radarTrackId
+  def get_lead_data(src: log.RadarState.LeadData) -> dict:
+    return {
+      'dRel': src.dRel,
+      'yRel': src.yRel,
+      'vRel': src.vRel,
+      'aRel': src.deprecated.aRel,
+      'vLead': src.vLead,
+      'dPath': src.deprecated.dPath,
+      'vLat': src.deprecated.vLat,
+      'vLeadK': src.vLeadK,
+      'aLeadK': src.aLeadK,
+      'fcw': src.deprecated.fcw,
+      'status': src.present,
+      'aLeadTau': src.aLeadTau,
+      'modelProb': src.modelProb,
+      'radar': src.radar,
+      'radarTrackId': src.radarTrackId,
+    }
 
   def state_control_ext(self, sm: messaging.SubMaster) -> custom.CarControlSP:
-    CC_SP = custom.CarControlSP.new_message()
-
-    self.get_lead_data(CC_SP.leadOne, sm['radarState'].leadOne)
-    self.get_lead_data(CC_SP.leadTwo, sm['radarState'].leadTwo)
+    if sm.recv_frame['radarState'] != self._lead_frame:
+      self._lead_frame = sm.recv_frame['radarState']
+      self._leads = (self.get_lead_data(sm['radarState'].leadOne), self.get_lead_data(sm['radarState'].leadTwo))
 
     # MADS state
     mads_src = sm['selfdriveStateSP'].mads
-    CC_SP.mads.state = mads_src.state
-    CC_SP.mads.enabled = mads_src.enabled
-    CC_SP.mads.active = mads_src.active
-    CC_SP.mads.available = mads_src.available
+    mads = {
+      'state': mads_src.state,
+      'enabled': mads_src.enabled,
+      'active': mads_src.active,
+      'available': mads_src.available,
+    }
 
     # ICBM state
     icbm_src = sm['selfdriveStateSP'].intelligentCruiseButtonManagement
-    CC_SP.intelligentCruiseButtonManagement.state = icbm_src.state
-    CC_SP.intelligentCruiseButtonManagement.sendButton = icbm_src.sendButton
-    CC_SP.intelligentCruiseButtonManagement.vTarget = icbm_src.vTarget
+    icbm = {
+      'state': icbm_src.state,
+      'sendButton': icbm_src.sendButton,
+      'vTarget': icbm_src.vTarget,
+    }
 
-    return CC_SP
+    return custom.CarControlSP.new_message(leadOne=self._leads[0], leadTwo=self._leads[1], mads=mads,
+                                           intelligentCruiseButtonManagement=icbm)
 
   @staticmethod
   def publish_ext(CC_SP: custom.CarControlSP, sm: messaging.SubMaster, pm: messaging.PubMaster) -> None:

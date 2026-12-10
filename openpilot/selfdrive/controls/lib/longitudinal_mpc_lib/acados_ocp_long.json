@@ -438,7 +438,7 @@
         "qp_solver": "PARTIAL_CONDENSING_HPIPM",
         "qp_solver_cond_N": 1,
         "qp_solver_cond_ric_alg": 1,
-        "qp_solver_iter_max": 10,
+        "qp_solver_iter_max": 20,
         "qp_solver_ric_alg": 1,
         "qp_solver_tol_comp": 0.001,
         "qp_solver_tol_eq": 0.001,

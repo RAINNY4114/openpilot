@@ -8,7 +8,7 @@ DIAG_PATH = os.environ.get('EGPU_DIAG_PATH', '/data/egpu_diag.jsonl')
 DIAG_MAX_BYTES = 256 * 1024
 RETRY_PATH = os.environ.get('EGPU_RETRY_PATH', '/data/egpu_retry.json')
 
-RETRY_MAX = 1
+RETRY_MAX = 3
 RETRY_BACKOFF = (10.0, 30.0, 60.0)
 
 _TRANSFER = {

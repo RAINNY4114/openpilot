@@ -17,7 +17,9 @@ class CarControllerParams:
   LKA_STEP = 3          # Lane_Assist_Data1, 33Hz
   ACC_CONTROL_STEP = 2  # ACCDATA, 50Hz
   LKAS_UI_STEP = 100    # IPMA_Data, 1Hz
-  ACC_UI_STEP = 20      # ACCDATA_3, 5Hz
+  ACC_UI_STEP = 20      # ACCDATA_3, 5Hz (also paces the TJA toggle button press)
+  ACC_UI_FAST_STEP = 2  # ACCDATA_3, 50Hz: keeps our copy the freshest on the bus so the
+                        # IPMA's stale "FCW unavailable" frame is overwritten within 20ms
   BUTTONS_STEP = 5      # Steering_Data_FD1, 10Hz, but send twice as fast
 
   STEER_DRIVER_ALLOWANCE = 1.0  # Driver intervention threshold, Nm

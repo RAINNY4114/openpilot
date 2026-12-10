@@ -660,7 +660,7 @@ void long_acados_create_6_set_opts(long_solver_capsule* capsule)
 
 
 
-    int qp_solver_iter_max = 10;
+    int qp_solver_iter_max = 20;
     ocp_nlp_solver_opts_set(nlp_config, nlp_opts, "qp_iter_max", &qp_solver_iter_max);
 
 

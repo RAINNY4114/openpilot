@@ -92,8 +92,12 @@ class DesireHelper:
     self._auto_active = False
     self._auto_confirm_timer = 0.0
     self._auto_release = False
+    # [AO_SOURCE_20261204] True once the AO prompt was actually voiced.
+    self._auto_voice_confirmed = True
     self._nudge_dir = LaneChangeDirection.none
     self._nudge_since = 0.0
+    self.turn_frames = 0
+    self.turn_repulse = 98
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -101,8 +105,11 @@ class DesireHelper:
 
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
              auto_lane_change_direction=None, auto_confirm_delay_sec=None,
-             ao_overtake_enabled=None):
+             ao_overtake_enabled=None, auto_voice_confirmed=None):
     raw_cs = carstate
+    # [AO_SOURCE_20261204] None keeps the legacy behaviour for callers that do
+    # not run the voice handshake; modeld always passes an explicit value.
+    self._auto_voice_confirmed = True if auto_voice_confirmed is None else bool(auto_voice_confirmed)
     driver_blinker = bool(raw_cs.leftBlinker or raw_cs.rightBlinker)
     auto_dir = auto_lane_change_direction
     if auto_dir is None or auto_dir == LaneChangeDirection.none:
@@ -187,8 +194,13 @@ class DesireHelper:
 
         self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
 
+        # [AO_SOURCE_20261204] The 3 s lead time only counts once the prompt has
+        # actually been voiced. Without the ack the vehicle keeps preparing and
+        # never steers, so a muted or busy audio path cannot become a silent
+        # automatic lane change.
         auto_ready = (not self._auto_active) or \
-                     (self._auto_confirm_timer >= confirm_delay and not raw_cs.brakePressed)
+                     (self._auto_confirm_timer >= confirm_delay and not raw_cs.brakePressed
+                      and self._auto_voice_confirmed)
         # [AO_SWITCH_GATE_20261125] 仅自动注入路径由 Lincoln Auto overtake 开关决定；
         # 手动拨杆(nudge)路径不读该开关，行为保持不变。
         if self._auto_active:
@@ -219,8 +231,10 @@ class DesireHelper:
     self.prev_one_blinker = one_blinker and lateral_active
 
     if self.lane_turn_direction != TurnDirection.none:
-      self.desire = TURN_DESIRES[self.lane_turn_direction]
+      self.turn_frames += 1
+      self.desire = TURN_DESIRES[self.lane_turn_direction] if self.turn_frames % self.turn_repulse else log.Desire.none
     else:
+      self.turn_frames = 0
       self.desire = log.Desire.none
       if self.lane_change_state == LaneChangeState.laneChangeStarting:
         if self.lane_change_direction == LaneChangeDirection.left:

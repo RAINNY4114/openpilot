@@ -21,7 +21,19 @@ def read_token():
     return os.environ.get("MAPBOX_TOKEN", "").strip()
 
 def car_position(p):
-  raw = p.get("LastGPSPositionLLK")
+  # [GPS_LLK_DIRECTIO] LastGPSPositionLLK is NOT in Params whitelist;
+  # p.get() raises UnknownKeyName. Read the legacy key with direct file I/O.
+  raw = None
+  for _d in ("/dev/shm/params", "/data/params/d"):
+    try:
+      with open(os.path.join(_d, "LastGPSPositionLLK")) as _f:
+        raw = _f.read().strip()
+      if raw:
+        break
+    except OSError:
+      pass
+  if not raw:
+    raw = p.get("LastGPSPositionFused")
   if raw:
     try:
       d = json.loads(raw) if isinstance(raw, str) else raw

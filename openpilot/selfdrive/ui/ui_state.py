@@ -11,15 +11,19 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.lib.prime_state import PrimeState
+from openpilot.selfdrive.ui.lib.notifications import Notifications
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.common.hardware import HARDWARE, PC
-from openpilot.common.hardware.usb import cable_connected, get_usb_state, is_chestnut_usb_id
+from openpilot.common.hardware.usb import cable_connected, get_usb_state, is_chestnut_usb_id, usb_host_connected
 from openpilot.selfdrive.modeld.helpers import chestnut_compiled
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 
 from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP, DeviceSP
 
 BACKLIGHT_OFFROAD = 65 if HARDWARE.get_device_type() == "mici" else 50
+BACKLIGHT_MIN = 30  # the lowest backlight the display shows properly
+# auto brightness goes below the backlight's floor by dimming the UI, down to 40% black
+BRIGHTNESS_MIN = BACKLIGHT_MIN * 0.6 if HARDWARE.get_device_type() == "mici" else BACKLIGHT_MIN
 PARAM_UPDATE_TIME = 1 / 5.0
 
 
@@ -83,10 +87,11 @@ class UIState(UIStateSP):
     )
 
     self.prime_state = PrimeState()
+    self.notifications = Notifications()
 
     # UI Status tracking
     self.status: UIStatus = UIStatus.DISENGAGED
-    self.started_frame: int = 0
+    self._started_frame: int = 0
     self.started_time: float = 0.0
     self._engaged_prev: bool = False
     self._started_prev: bool = False
@@ -114,11 +119,12 @@ class UIState(UIStateSP):
     self.panda_type: log.PandaState.PandaType = log.PandaState.PandaType.unknown
     self.personality: log.LongitudinalPersonality = log.LongitudinalPersonality.standard
     self.has_longitudinal_control: bool = False
+    self.personality_param: int = log.LongitudinalPersonality.standard
     self.is_body: bool | None = False
     self.CP: car.CarParams | None = None
     self.light_sensor: float = -1.0
 
-    self.auto_day_night_enabled: bool = False
+    self.auto_day_night_enabled: bool = True  # FORD_AUTO_DAY_NIGHT_20261207
     self.is_dark_mode: bool = False
     self._dark_timer_start: float = 0.0
     self._dark_threshold: float = 15.0
@@ -151,8 +157,12 @@ class UIState(UIStateSP):
   def is_offroad(self) -> bool:
     return not self.started
 
+  def received_since_started(self, service: str) -> bool:
+    return self.sm.recv_frame[service] > self._started_frame
+
   def update(self) -> None:
     self.prime_state.start()  # start thread after manager forks ui
+    self.notifications.start()
     if self._params_thread is None:
       self._params_thread = threading.Thread(target=self._params_refresh_worker, daemon=True)
       self._params_thread.start()
@@ -237,11 +247,11 @@ class UIState(UIStateSP):
 
     # Handle onroad/offroad transition
     if self.started != self._started_prev or self.sm.frame == 1:
+      self.status = UIStatus.DISENGAGED
       if self.started:
-        self.status = UIStatus.DISENGAGED
-        self.started_frame = self.sm.frame
+        self._started_frame = self.sm.frame
         self.started_time = time.monotonic()
-        self.chestnut_present = self.sm["deviceState"].chestnutPresent or (self.chestnut_compiled and self.usb_connected)
+        self.chestnut_present = self.sm["deviceState"].chestnutPresent or (self.chestnut_compiled and self.usb_connected and not usb_host_connected())
 
       for callback in self._offroad_transition_callbacks:
         callback()
@@ -264,14 +274,15 @@ class UIState(UIStateSP):
 
     self.chestnut_present = detected
 
-    model_seen = self.sm.recv_frame["modelV2"] > self.started_frame
+    model_seen = self.received_since_started("modelV2")
     if not self.chestnut_present:
       self.chestnut_state = ChestnutState.DISCONNECTED
     elif not self.chestnut_compiled:
       self.chestnut_state = ChestnutState.UNCOMPILED
     elif self.chestnut_loading or not model_seen:
       self.chestnut_state = ChestnutState.LOADING
-    elif self.chestnut_state == ChestnutState.FAILED or not detected or (model_seen and (not self.sm.alive["modelV2"] or not self.sm["modelV2"].big)):
+    # [CHESTNUT_UI_RECOVER_20261205] drop FAILED self-lock so icon recovers when model returns
+    elif not detected or (model_seen and (not self.sm.alive["modelV2"] or not self.sm["modelV2"].big)):
       self.chestnut_state = ChestnutState.FAILED
     elif self.chestnut_active is False:
       self.chestnut_state = ChestnutState.FAILED
@@ -293,6 +304,7 @@ class UIState(UIStateSP):
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
     self.always_on_dm = self.params.get_bool("AlwaysOnDM")
+    self.personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.navigation_enabled = self.params.get_bool("NavigationEnabled")
     self.nav_destination_set = self.params.get("NavDestination") is not None
     self.chestnut_active = self.params.get("ChestnutActive")
@@ -316,10 +328,10 @@ class UIState(UIStateSP):
         self.usb_connected_ts = None
         self.usb_unknown = False
 
-    try:
-      self.auto_day_night_enabled = self.params.get_bool("AutoDayNightMode")
-    except Exception:
-      self.auto_day_night_enabled = False
+    # FORD_AUTO_DAY_NIGHT_20261207: AutoDayNightMode is not registered in common/params_keys.h,
+    # so Params.get_bool() raises UnknownKeyName and the old try/except silently disabled this.
+    # No new params key - auto day/night runs unconditionally (needs light_sensor >= 0 to act).
+    self.auto_day_night_enabled = True
 
     UIStateSP.update_params(self)
 
@@ -406,7 +418,7 @@ class Device(DeviceSP):
       else:
         clipped_brightness = ((clipped_brightness + 16.0) / 116.0) ** 3.0
 
-      min_brightness = 30
+      min_brightness = BRIGHTNESS_MIN
       if gui_app.sunnypilot_ui():
         min_brightness = DeviceSP.set_min_onroad_brightness(ui_state, min_brightness)
       if ui_state.auto_day_night_enabled and ui_state.is_dark_mode:
@@ -414,11 +426,15 @@ class Device(DeviceSP):
 
       clipped_brightness = float(np.interp(clipped_brightness, [0, 1], [min_brightness, 100]))
 
-    brightness = round(self._brightness_filter.update(clipped_brightness))
+    brightness = self._brightness_filter.update(clipped_brightness)
 
     if gui_app.sunnypilot_ui():
-      brightness = DeviceSP.set_onroad_brightness(ui_state, self._awake, brightness)
-
+      brightness = DeviceSP.set_onroad_brightness(ui_state, self._awake, brightness, BRIGHTNESS_MIN, BACKLIGHT_MIN)
+      brightness, dim = DeviceSP.backlight_and_dim(brightness, BACKLIGHT_MIN, dims=BRIGHTNESS_MIN < BACKLIGHT_MIN)
+      gui_app.set_dim(dim)
+    else:
+      gui_app.set_dim(1 - brightness / BACKLIGHT_MIN)
+      brightness = round(max(brightness, BACKLIGHT_MIN)) if brightness > 0 else 0
     if not self._awake:
       brightness = 0
 

@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 import json
 import math
+import os
 import time
 from collections import deque
 
@@ -173,7 +174,18 @@ def main():
     pm.send('gpsLocationSP', msg)
 
     if fuser.valid and time.monotonic() - last_seed > SEED_INTERVAL:
-      params.put("LastGPSPositionLLK", json.dumps({"latitude": fuser.lat, "longitude": fuser.lon}))
+      payload = json.dumps({"latitude": fuser.lat, "longitude": fuser.lon})
+      params.put("LastGPSPositionFused", payload)
+      # [GPS_LLK_DIRECTIO] LastGPSPositionLLK is NOT in libparams_c.so whitelist.
+      # Params.put() raises UnknownKeyName and kills gps_fuser every SEED_INTERVAL.
+      # Write the legacy key with direct file I/O (fork convention) instead.
+      for _d in ("/dev/shm/params", "/data/params/d"):
+        try:
+          with open(os.path.join(_d, "LastGPSPositionLLK"), "w") as _f:
+            _f.write(payload)
+          break
+        except OSError:
+          continue
       last_seed = time.monotonic()
 
 

@@ -6,13 +6,14 @@ See the LICENSE.md file in the root directory for more details.
 """
 import math
 
-import pyray as rl
+import raylib_nb as rl
 import time
 from dataclasses import dataclass
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
 from openpilot.sunnypilot.sunnylink.api import UNREGISTERED_SUNNYLINK_DONGLE_ID
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.multilang import tr_noop
+from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 
 PING_TIMEOUT_NS = 80_000_000_000  # 80 seconds in nanoseconds
@@ -21,8 +22,38 @@ METRIC_MARGIN = 30
 METRIC_START_Y = 300
 HOME_BTN = rl.Rectangle(60, 860, 180, 180)
 
-CHESTNUT_ICON_WIDTH = 180
-CHESTNUT_ICON_HEIGHT = 133
+# [EGPU_ICON_SHRINK_20261208] The chestnut badge used to fill the whole 180x180 home button, which
+# left only 2.5 px between the icon and the temperature line under it - white text right against a
+# bright icon is unreadable. Shrink the badge and centre icon + text as one block inside the button.
+CHESTNUT_ICON_WIDTH = 140
+CHESTNUT_ICON_HEIGHT = 104
+
+# [EGPU_INFO_20261207] The GPU badge only reports the sunnypilot chestnut state, so it goes green as
+# soon as the dock enumerates. This line carries the real numbers underneath it: the SMU edge
+# temperature and socket power, written by the modeld Sampler into /data/ford_params. Those two
+# keys are not registered in params_keys.h, so the file has to be read directly instead of through
+# Params.get(), which raises UnknownKeyName for them.
+EGPU_INFO_FONT_SIZE = 34
+EGPU_INFO_GAP = 10
+EGPU_INFO_TTL = 1.0
+EGPU_PARAM_DIRS = ("/data/ford_params", "/data/params/d", "/dev/shm/params")
+
+# [EGPU_INFO_BIGGER_20261208] icon + gap + text, anchored to the top of HOME_BTN (860..1040) instead
+# of centred in it: centring only leaves 16 px of slack, which is not enough room for a font this
+# size, and the badge sat low enough that the numbers under it were hard to read at a glance.
+# Icon 864..968, text 978..1012, 28 px of margin left underneath.
+CHESTNUT_ICON_Y = HOME_BTN.y + 4
+EGPU_INFO_Y = CHESTNUT_ICON_Y + CHESTNUT_ICON_HEIGHT + EGPU_INFO_GAP
+
+
+def read_egpu_param(key: str) -> str | None:
+  for d in EGPU_PARAM_DIRS:
+    try:
+      with open(f"{d}/{key}") as f:
+        return f.read().strip()
+    except OSError:
+      continue
+  return None
 
 
 # Color scheme
@@ -62,6 +93,8 @@ class SidebarSP:
     self._chestnut_green_img = gui_app.texture("icons_mici/chestnut_green.png", CHESTNUT_ICON_WIDTH, CHESTNUT_ICON_HEIGHT)
     self._chestnut_default_img = gui_app.texture("icons_mici/chestnut.png", CHESTNUT_ICON_WIDTH, CHESTNUT_ICON_HEIGHT)
     self._chestnut_orange_img = gui_app.texture("icons_mici/chestnut_orange.png", CHESTNUT_ICON_WIDTH, CHESTNUT_ICON_HEIGHT)
+    # (monotonic, temp, power); refreshed at most once a second, never per frame
+    self._egpu_info_cache: tuple[float, str | None, str | None] = (0.0, None, None)
 
   def _update_sunnylink_status(self):
     if not ui_state.params.get_bool("SunnylinkEnabled"):
@@ -102,7 +135,7 @@ class SidebarSP:
       icon, opacity = self._chestnut_green_img, 1.0
 
     x = HOME_BTN.x + (HOME_BTN.width - icon.width) / 2
-    y = HOME_BTN.y + (HOME_BTN.height - icon.height) / 2
+    y = CHESTNUT_ICON_Y
     return icon, rl.Vector2(x, y), opacity
 
   def _draw_metrics_w_sunnylink(self, rect: rl.Rectangle, _temp, _panda, _connect):
@@ -112,3 +145,28 @@ class SidebarSP:
     spacing = available_height / max(1, len(metrics) - 1)
 
     return metrics, start_y, spacing
+
+  def _draw_chestnut_info(self, rect: rl.Rectangle) -> None:
+    if ui_state.chestnut_state == ChestnutState.DISCONNECTED:
+      return
+
+    now = time.monotonic()
+    t, temp, power = self._egpu_info_cache
+    if now - t > EGPU_INFO_TTL:
+      temp = read_egpu_param("dp_egpu_temp")
+      power = read_egpu_param("dp_egpu_power")
+      self._egpu_info_cache = (now, temp, power)
+
+    parts = []
+    if temp:
+      parts.append(f"{temp}\u00b0C")
+    if power:
+      parts.append(f"{power}W")
+    txt = " ".join(parts) if parts else "--"
+    col = Colors.WHITE if parts else Colors.DISABLED
+
+    # [EGPU_INFO_BIGGER_20261208] semi-bold: at this size the regular weight reads thin against a
+    # bright badge, and these two numbers are meant to be caught with a glance off the road.
+    w = measure_text_cached(self._font_bold, txt, EGPU_INFO_FONT_SIZE).x
+    cx = HOME_BTN.x + HOME_BTN.width / 2
+    rl.draw_text_ex(self._font_bold, txt, rl.Vector2(cx - w / 2, EGPU_INFO_Y), EGPU_INFO_FONT_SIZE, 0, col)

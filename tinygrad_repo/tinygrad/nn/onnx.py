@@ -1,6 +1,6 @@
 # pylint: disable=possibly-unused-variable
-from typing import Any, Sequence, cast, Literal, NamedTuple, Generator
-import dataclasses, functools, io, math, types, warnings, pathlib, sys, os, struct, enum
+from typing import Any, Sequence, cast, Literal, NamedTuple, Generator, Callable
+import dataclasses, functools, io, math, types, warnings, pathlib, os, struct, enum
 from tinygrad.nn.state import TensorIO
 from tinygrad.tensor import Tensor, is_numpy_ndarray
 from tinygrad.mixin.op import ReductionStr
@@ -79,14 +79,12 @@ class PBBufferedReader(io.BufferedReader):
   def decode_varint(self) -> int:
     """Reference: https://protobuf.dev/programming-guides/encoding/#varints"""
     result = 0
-    shift = 0
-    while True:
+    for shift in range(0, 70, 7):
       data = self.read(1)
       if data == b"": raise EOFError("decode_varint EOF")
       result |= (data[0] & 0x7F) << shift
       if not (data[0] & 0x80): return result
-      shift += 7
-      if shift >= 70: raise ValueError("Varint too long")
+    raise ValueError("Varint too long")
 
   def read_delimited(self, use_tensor=False):
     str_len = self.decode_varint()
@@ -132,10 +130,6 @@ class OnnxPBParser:
     else: self.tensor = inp
     self.reader = PBBufferedReader(self.tensor)
 
-  def parse(self) -> dict:
-    """Parses the ONNX model into a nested dictionary. """
-    return self._parse_ModelProto()
-
   def _parse_message(self, end_pos: int) -> Generator[tuple[int, WireType], None, None]:
     while self.reader.tell() < end_pos:
       tag = self.reader.decode_varint()
@@ -146,46 +140,31 @@ class OnnxPBParser:
     start_pos = self.reader.tell()
     return start_pos + str_len
 
-  def _parse_ModelProto(self) -> dict:
-    """Entry point for parsing the ONNX model."""
-    obj: dict[str, Any] = {"opset_import": []}
-    for fid, wire_type in self._parse_message(self.reader.len):
-      if fid == 8: obj["opset_import"].append(self._parse_OperatorSetIdProto())
-      else: self.reader.skip_field(wire_type)
+  def _parse_fields(self, obj:dict[str, Any], fields:dict[int, tuple[str, Callable[[], Any]]], end_pos:int|None=None) -> dict[str, Any]:
+    repeated = {k for k,v in obj.items() if isinstance(v, list)}
+    for fid, wire_type in self._parse_message(self._decode_end_pos() if end_pos is None else end_pos):
+      if (f := fields.get(fid)) is None: self.reader.skip_field(wire_type)
+      elif f[0] in repeated: obj[f[0]].append(f[1]())
+      else: obj[f[0]] = f[1]()
+    return obj
+
+  def parse(self) -> dict:
+    """Parses the ONNX model (a ModelProto) into a nested dictionary."""
+    obj = self._parse_fields({"opset_import": []}, {8: ("opset_import", self._parse_OperatorSetIdProto)}, self.reader.len)
     self.opset_imports = {Domain.from_onnx(x.get('domain')):x.get('version', 1) for x in obj["opset_import"]}
     self.reader.seek(0)
-    for fid, wire_type in self._parse_message(self.reader.len):
-      match fid:
-        case 4: obj["domain"] = self.reader.read_string()
-        case 5: obj["model_version"] = self.reader.read_int64()
-        case 7: obj["graph"] = self._parse_GraphProto()
-        case _: self.reader.skip_field(wire_type)
-    return obj
+    return self._parse_fields(obj, {4: ("domain", self.reader.read_string), 5: ("model_version", self.reader.read_int64),
+                                    7: ("graph", self._parse_GraphProto)}, self.reader.len)
 
   def _parse_GraphProto(self) -> dict:
-    obj: dict[str, Any] = {"node": [], "initializer": [], "input": [], "output": []}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["node"].append(self._parse_NodeProto())
-        case 2: obj["name"] = self.reader.read_string()
-        case 5: obj["initializer"].append(self._parse_TensorProto())
-        case 11: obj["input"].append(self._parse_ValueInfoProto())
-        case 12: obj["output"].append(self._parse_ValueInfoProto())
-        case _: self.reader.skip_field(wire_type)
-    return obj
+    return self._parse_fields({"node": [], "initializer": [], "input": [], "output": []}, {1: ("node", self._parse_NodeProto),
+      2: ("name", self.reader.read_string), 5: ("initializer", self._parse_TensorProto), 11: ("input", self._parse_ValueInfoProto),
+      12: ("output", self._parse_ValueInfoProto)})
 
   def _parse_NodeProto(self) -> dict:
-    obj: dict[str, Any] = {"input": [], "output": [], "attribute": [], "domain": None}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["input"].append(self.reader.read_string())
-        case 2: obj["output"].append(self.reader.read_string())
-        case 3: obj["name"] = self.reader.read_string()
-        case 4: obj["op_type"] = self.reader.read_string()
-        case 5: obj["attribute"].append(self._parse_AttributeProto())
-        case 6: obj["doc_string"] = self.reader.read_string()
-        case 7: obj["domain"] = self.reader.read_string()
-        case _: self.reader.skip_field(wire_type)
+    obj = self._parse_fields({"input": [], "output": [], "attribute": [], "domain": None}, {1: ("input", self.reader.read_string),
+      2: ("output", self.reader.read_string), 3: ("name", self.reader.read_string), 4: ("op_type", self.reader.read_string),
+      5: ("attribute", self._parse_AttributeProto), 6: ("doc_string", self.reader.read_string), 7: ("domain", self.reader.read_string)})
 
     # parse node
     attributes = {attr_dict["name"]: attr_dict[AttributeType(attr_dict["type"]).to_field_name()] for attr_dict in obj["attribute"]}
@@ -194,25 +173,15 @@ class OnnxPBParser:
     return obj
 
   def _parse_TensorProto(self) -> dict:
-    obj: dict[str, Any] = {"dims": []}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["dims"].append(self.reader.read_int64())
-        case 2: obj["data_type"] = self.reader.read_int64()
-        case 4: obj["float_data"] = self.reader.read_packed_floats()
-        case 5: obj["int32_data"] = self.reader.read_packed_int64s()
-        case 7: obj["int64_data"] = self.reader.read_packed_int64s()
-        case 8: obj["name"] = self.reader.read_string()
-        case 9: obj["raw_data"] = self.reader.read_bytes()
-        case 10: obj["double_data"] = self.reader.read_packed_floats()
-        case 11: obj["uint64_data"] = self.reader.read_packed_int64s()
-        case 13: obj.setdefault("external_data", []).append(self._parse_StringStringEntryProto())
-        case 14: obj["data_location"] = self.reader.read_int64()
-        case _: self.reader.skip_field(wire_type)
+    obj = self._parse_fields({"dims": [], "external_data": []}, {1: ("dims", self.reader.read_int64), 2: ("data_type", self.reader.read_int64),
+      4: ("float_data", self.reader.read_packed_floats), 5: ("int32_data", self.reader.read_packed_int64s),
+      7: ("int64_data", self.reader.read_packed_int64s), 8: ("name", self.reader.read_string), 9: ("raw_data", self.reader.read_bytes),
+      10: ("double_data", self.reader.read_packed_floats), 11: ("uint64_data", self.reader.read_packed_int64s),
+      13: ("external_data", self._parse_StringStringEntryProto), 14: ("data_location", self.reader.read_int64)})
 
     # load external data
     if self.load_external_data and obj.get("data_location", 0) == 1:
-      if "external_data" not in obj: raise ValueError("no external_data")
+      if not obj["external_data"]: raise ValueError("no external_data")
       location, length, offset = None, None, 0
       for kv in obj["external_data"]:
         if kv["key"] == "location": location = kv["value"]
@@ -244,36 +213,20 @@ class OnnxPBParser:
     data = data.bitcast(dtype).reshape(shape).to(Device.DEFAULT)
     # const folding
     if shape == ():
-      if data.dtype == dtypes.float16 and sys.version_info < (3, 12): data = data.cast(dtypes.float32)
-      data = Tensor(data.item(), dtype=dtype).reshape(shape)
+      data = Tensor(data.item(), dtype=dtype)
     obj["parsed_tensor"] = data
     return obj
 
   def _parse_AttributeProto(self) -> dict:
-    obj: dict[str, Any] = {"floats": [], "ints": [], "strings": []}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["name"] = self.reader.read_string()
-        case 2: obj["f"] = self.reader.read_float()
-        case 3: obj["i"] = self.reader.read_int64()
-        case 4: obj["s"] = self.reader.read_bytes().data().tobytes().decode("utf8")
-        case 5: obj["t"] = self._parse_TensorProto()['parsed_tensor']
-        case 6: obj["g"] = OnnxRunner._from_subgraph(self._parse_GraphProto())
-        case 7: obj["floats"].append(self.reader.read_float())
-        case 8: obj["ints"].append(self.reader.read_int64())
-        case 9: obj["strings"].append(self.reader.read_bytes().data().tobytes().decode("utf8"))
-        case 20: obj["type"] = self.reader.read_int64()
-        case _: self.reader.skip_field(wire_type)
+    obj = self._parse_fields({"floats": [], "ints": [], "strings": []}, {1: ("name", self.reader.read_string), 2: ("f", self.reader.read_float),
+      3: ("i", self.reader.read_int64), 4: ("s", self.reader.read_string), 5: ("t", lambda: self._parse_TensorProto()['parsed_tensor']),
+      6: ("g", lambda: OnnxRunner._from_subgraph(self._parse_GraphProto())), 7: ("floats", self.reader.read_float),
+      8: ("ints", self.reader.read_int64), 9: ("strings", self.reader.read_string), 20: ("type", self.reader.read_int64)})
     obj["floats"], obj["ints"], obj["strings"] = tuple(obj["floats"]), tuple(obj["ints"]), tuple(obj["strings"])
     return obj
 
   def _parse_ValueInfoProto(self) -> dict:
-    obj: dict[str, Any] = {}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["name"] = self.reader.read_string()
-        case 2: obj["type"] = self._parse_TypeProto()
-        case _: self.reader.skip_field(wire_type)
+    obj = self._parse_fields({}, {1: ("name", self.reader.read_string), 2: ("type", self._parse_TypeProto)})
 
     # parse type
     if "type" not in obj: return {**obj, "parsed_type": None}
@@ -287,66 +240,26 @@ class OnnxPBParser:
     return obj
 
   def _parse_TypeProto(self) -> dict:
-    obj: dict[str, Any] = {}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["tensor_type"] = self._parse_TypeProtoTensor()
-        case 4: obj["sequence_type"] = self._parse_TypeProtoWrapper()
-        case 9: obj["optional_type"] = self._parse_TypeProtoWrapper()
-        case _: self.reader.skip_field(wire_type)
-    return obj
+    return self._parse_fields({}, {1: ("tensor_type", self._parse_TypeProtoTensor), 4: ("sequence_type", self._parse_TypeProtoWrapper),
+                                   9: ("optional_type", self._parse_TypeProtoWrapper)})
 
   def _parse_TypeProtoTensor(self) -> dict:
-    obj: dict[str, Any] = {}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["elem_type"] = self.reader.read_int64()
-        case 2: obj["shape"] = self._parse_TensorShapeProto()
-        case _: self.reader.skip_field(wire_type)
-    return obj
+    return self._parse_fields({}, {1: ("elem_type", self.reader.read_int64), 2: ("shape", self._parse_TensorShapeProto)})
 
   def _parse_TypeProtoWrapper(self) -> dict:
-    obj = {}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["elem_type"] = self._parse_TypeProto()
-        case _: self.reader.skip_field(wire_type)
-    return obj
+    return self._parse_fields({}, {1: ("elem_type", self._parse_TypeProto)})
 
   def _parse_TensorShapeProto(self) -> dict:
-    obj: dict[str, Any] = {"dim": []}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["dim"].append(self._parse_TensorShapeProtoDimension())
-        case _: self.reader.skip_field(wire_type)
-    return obj
+    return self._parse_fields({"dim": []}, {1: ("dim", self._parse_TensorShapeProtoDimension)})
 
   def _parse_TensorShapeProtoDimension(self) -> dict:
-    obj: dict[str, Any] = {}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["dim_value"] = self.reader.read_int64()
-        case 2: obj["dim_param"] = self.reader.read_string()
-        case _: self.reader.skip_field(wire_type)
-    return obj
+    return self._parse_fields({}, {1: ("dim_value", self.reader.read_int64), 2: ("dim_param", self.reader.read_string)})
 
   def _parse_StringStringEntryProto(self) -> dict:
-    obj: dict[str, Any] = {}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["key"] = self.reader.read_string()
-        case 2: obj["value"] = self.reader.read_string()
-        case _: self.reader.skip_field(wire_type)
-    return obj
+    return self._parse_fields({}, {1: ("key", self.reader.read_string), 2: ("value", self.reader.read_string)})
 
   def _parse_OperatorSetIdProto(self) -> dict:
-    obj: dict[str, Any] = {}
-    for fid, wire_type in self._parse_message(self._decode_end_pos()):
-      match fid:
-        case 1: obj["domain"] = self.reader.read_string()
-        case 2: obj["version"] = self.reader.read_int64()
-        case _: self.reader.skip_field(wire_type)
-    return obj
+    return self._parse_fields({}, {1: ("domain", self.reader.read_string), 2: ("version", self.reader.read_int64)})
 
 # ***** python const *****
 required_input_python_consts: dict[str, tuple[int, ...]] = {
@@ -432,9 +345,11 @@ class OnnxRunner:
   def _get_python_const(self, name:str, op:str, idx:int) -> list[ConstType]|ConstType|bytes|Any:
     """Convert tensor to python const with name-based caching for JIT stability."""
     t = self.graph_values[name]
-    if idx not in required_input_python_consts.get(op, ()) or not isinstance(t, Tensor): return t
+    # a Constant/initializer Gather index is a python const too, for the shrink fast path
+    const_inputs = (1,) if op == "Gather" and name in self.const_names else required_input_python_consts.get(op, ())
+    if idx not in const_inputs or not isinstance(t, Tensor): return t
+    if name in self.graph_inputs: return _to_python_const(t)
     # cache by name - safe because JIT requires fixed input shapes, so computed values (Shape ops) are deterministic
-    # true graph inputs that are python consts are rare; if they change across runs, cached value will be wrong
     if (cached := self._python_const_cache.get(name)) is None: cached = self._python_const_cache[name] = _to_python_const(t)
     return cached
 
@@ -451,11 +366,6 @@ class OnnxRunner:
         # provide additional opts
         if node.op == "Split" and 'num_outputs' not in opts: opts['num_outputs'] = len(node.outputs)
         if node.op in {"Gradient", "If"}: opts['intermediate_tensors'] = self.graph_values
-        # for Gather, convert indices to python const if from Constant/initializer for shrink fast path
-        if node.op == "Gather" and len(node.inputs) > 1 and node.inputs[1] in self.const_names:
-          idx_name, cache = node.inputs[1], self._python_const_cache
-          if (cached := cache.get(idx_name)) is None: cached = cache[idx_name] = _to_python_const(self.graph_values[idx_name])
-          inps[1] = cached
 
         if debug >= 1: print((f"[{self.graph_name}] " if self.graph_name else "") + f"{num}: op '{node.op}' opt {opts}")
         if debug >= 2 and node.inputs: print("\tinputs:\n" + "\n".join(f"\t\t{x} - {i!r}" for x,i in zip(node.inputs, inps)))
@@ -743,14 +653,12 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
                     output_padding:tuple[int, ...]|int=0, strides:tuple[int, ...]|int=1):
     input_shape_, kernel_shape_ = X.shape[2:], (kernel_shape or W.shape[2:])
     strides_, dilations_, output_padding_ = (make_tuple(x, len(input_shape_)) for x in (strides, dilations, output_padding))
+    if output_shape is None and pads is None:
+      if auto_pad == "NOTSET": pads = [0] * (2 * len(input_shape_))
+      else: output_shape = [int(i)*s for i,s in zip(input_shape_, strides_)]
     if output_shape is not None: # we pad according to output_shape
       pads = _auto_pad([s_*(i-1) + op_ + ((k_-1)*d_+1) - os for s_,i,op_,k_,d_,os in
                         zip(strides_, input_shape_, output_padding_, kernel_shape_, dilations_, output_shape)], auto_pad)
-    if pads is None: # we generate pads
-      output_shape = output_shape or [int(X.shape[i+2]) * strides_[i] for i in range(len(strides_))]
-      pads = [int(strides_[i]*(input_shape_[i]-1)+output_padding_[i]+((kernel_shape_[i]-1)*dilations_[i]+1)-output_shape[i])
-              for i in range(len(input_shape_))]
-      pads = _auto_pad(pads, auto_pad) if auto_pad != "NOTSET" else [0] * len(input_shape_) * 2
     pads = _onnx_pads_to_tiny_pads(pads)
     return X.conv_transpose2d(W, B, group, strides_, dilations_, pads, output_padding_)
 
@@ -962,7 +870,7 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
     import numpy as np
     if not training_mode: return data, data.const_like(True, dtypes.bool)
     if seed is not None:
-      rand = Tensor(np.random.RandomState(seed).random(cast(tuple[int,...], data.shape)), dtype=data.dtype, device=data.device)
+      rand = Tensor(np.random.RandomState(seed).random(data.shape), dtype=data.dtype, device=data.device)
     else:
       rand = data.rand_like()
     mask = rand >= ratio
@@ -974,7 +882,8 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
   def _window(size, output_datatype, periodic, a):
     size = int(_resolve_const(size))
     N, n = (size if periodic else size - 1), Tensor.arange(size)
-    w = a[0] - a[1] * (n * (2 * math.pi / N)).cos() + a[2] * (n * (4 * math.pi / N)).cos()
+    w = a[0] - a[1] * (n * (2 * math.pi / N)).cos()
+    if a[2]: w = w + a[2] * (n * (4 * math.pi / N)).cos()
     return w.cast(OnnxDataType(output_datatype).to_dtype())
   def HannWindow(size, output_datatype:int=1, periodic:int=1): return _window(size, output_datatype, periodic, (0.5, 0.5, 0))
   def HammingWindow(size, output_datatype:int=1, periodic:int=1): return _window(size, output_datatype, periodic, (25/46, 21/46, 0))
@@ -1103,7 +1012,7 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
       assert num_heads is not None, "num_heads must be provided for 3D input"
       X = X.unflatten(-1, (num_heads, int(X.shape[-1]) // num_heads))
 
-    head_size = cast(int, X.shape[-1])
+    head_size = X.shape[-1]
     rot_dim = rotary_embedding_dim or head_size
     x_rotate, x_pass = X[..., :rot_dim], X[..., rot_dim:]
 
@@ -1124,10 +1033,9 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
   def NonZero(x:Tensor):
     mask = (x!=0).flatten()
     flat_idx = Tensor.arange(mask.numel(), dtype=dtypes.int64).masked_select(mask)
-    if flat_idx.ndim == 0: flat_idx = flat_idx.reshape(1)
     if x.ndim == 0:
       return Tensor.zeros((0, flat_idx.shape[0]), dtype=dtypes.int64, device=x.device)
-    strides = [prod(int(s) for s in x.shape[i+1:]) if i+1 < x.ndim else 1 for i in range(x.ndim)]
+    strides = [prod(int(s) for s in x.shape[i+1:]) for i in range(x.ndim)]
     coords = [((flat_idx // stride) % int(dim)) for stride, dim in zip(strides, x.shape)]
     return Tensor.stack(*coords, dim=0)
 
@@ -1157,7 +1065,7 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
     ret = x[(b_idx,) + tuple(i.squeeze(-1) for i in indices.split(1, -1))]
     return ret.reshape(*x_shape[:batch_dims], *i_shape[batch_dims:-1], *ret.shape[indices.ndim-1:])
   def ScatterND(x:Tensor, indices:Tensor, updates:Tensor, reduction:Literal["none", "add", "mul", "max", "min"]='none'):
-    assert updates.shape == indices.shape[:-1] + x.shape[cast(int, indices.shape[-1]):]
+    assert updates.shape == indices.shape[:-1] + x.shape[indices.shape[-1]:]
     for index, u in zip(indices.split(1, 0), updates.split(1, 0)):
       i = tuple(idx.squeeze(-1) for idx in index.squeeze(0).split(1, -1))
       u = u.squeeze(0)
@@ -1191,12 +1099,8 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
     return x.gather(axis, indices)
 
   def Compress(inp:Tensor, condition:list[bool], axis:int|None=None):
-    if axis is None:
-      inp = inp.flatten()
-      axis = 0
-    axis = inp._resolve_dim(axis)
-    con = Tensor([i for i,cond in enumerate(condition) if cond], device=inp.device) # compress in python
-    return inp[tuple(con if i == axis else slice(None) for i in range(inp.ndim))]
+    if axis is None: inp, axis = inp.flatten(), 0
+    return Gather(inp, Tensor([i for i,cond in enumerate(condition) if cond], device=inp.device), axis) # compress in python
 
   # ***** Quantization Ops *****
   def QuantizeLinear(x:Tensor, y_scale:Tensor, y_zero_point:Tensor|int=0, axis:int=1, block_size:int=0, output_dtype:int=0, saturate=1):

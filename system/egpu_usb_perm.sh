@@ -21,7 +21,37 @@ trap 'rm -f "$PIDFILE"' EXIT INT TERM
 
 echo "$(date -u +%FT%TZ) egpu_usb_perm start pid=$$" >>"$LOG"
 
+# FORD_CLOCK_RESTORE_20261204: rootfs is read-only and there is no battery-backed RTC, so a cold boot
+# starts before system_time_valid()'s min_date and token generation fails.
+# Restore the last known wall time (monotonic guard: only move forward, < 30 days).
+TIME_FILE=/data/last_known_time
+if [ -f "$TIME_FILE" ]; then
+  saved=$(cat "$TIME_FILE" 2>/dev/null || echo "")
+  now=$(date +%s)
+  case "$saved" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "$saved" -gt "$now" ] && [ $((saved - now)) -lt 31536000 ]; then
+        if date -s "@$saved" >/dev/null 2>&1; then
+          echo "$(date -u +%FT%TZ) restored clock from $saved ($((saved - now))s ahead)" >>"$LOG"
+        fi
+      fi
+      ;;
+  esac
+fi
+
+tick=0
 while true; do
+  # FORD_CHESTNUT_USB_MODE_20261204: AGNOS 20.6 leaves the second dwc3 in mode=none, so bus 3/4
+  # never register and the chestnut never enumerates (UI stuck on eGPU).
+  MODE_NODE=/sys/bus/platform/devices/a600000.ssusb/mode
+  if [ -w "$MODE_NODE" ]; then
+    m=$(cat "$MODE_NODE" 2>/dev/null)
+    if [ "$m" != "host" ]; then
+      echo host >"$MODE_NODE" 2>/dev/null && \
+        echo "$(date -u +%FT%TZ) set a600000.ssusb mode=$m -> host" >>"$LOG"
+    fi
+  fi
   for d in /sys/bus/usb/devices/*; do
     [ -r "$d/idVendor" ] || continue
     v=$(cat "$d/idVendor" 2>/dev/null)
@@ -38,5 +68,9 @@ while true; do
       fi
     fi
   done
+  tick=$((tick + 1))
+  if [ $((tick % 40)) -eq 0 ]; then
+    date +%s > "$TIME_FILE" 2>/dev/null || true
+  fi
   sleep 0.5
 done

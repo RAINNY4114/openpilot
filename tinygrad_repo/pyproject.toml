@@ -25,12 +25,10 @@ packages = [
   'tinygrad.codegen.late',
   'tinygrad.engine',
   'tinygrad.llm',
-  'tinygrad.llm.kernels',
   'tinygrad.mixin',
   'tinygrad.nn',
   'tinygrad.renderer',
   'tinygrad.renderer.amd',
-  'tinygrad.renderer.isa',
   'tinygrad.runtime',
   'tinygrad.runtime.autogen',
   'tinygrad.runtime.autogen.am',
@@ -43,14 +41,13 @@ packages = [
   'tinygrad.runtime.support.am',
   'tinygrad.runtime.support.rdma',
   'tinygrad.runtime.support.nv',
-  'tinygrad.schedule',
   'tinygrad.uop',
   'tinygrad.viz',
 ]
 
 [tool.setuptools.package-data]
 tinygrad = ["py.typed"]
-"tinygrad.llm" = ["chat.html"]
+"tinygrad.llm" = ["chat.html", "kernels/*.uir"]
 "tinygrad.viz" = ["index.html", "assets/**/*", "js/*"]
 
 
@@ -59,10 +56,10 @@ tinygrad = ["py.typed"]
 # triton = ["triton-nightly>=2.1.0.dev20231014192330"]
 linting = [
   "pylint",
-  "mypy==1.19.1",
+  "mypy==2.3.1",
   "typing-extensions",
   "pre-commit",
-  "ruff==0.14.10",
+  "ruff==0.16.4",
   "numpy",
   "typeguard",
 ]
@@ -76,9 +73,9 @@ testing_minimal = [
   "pytest-xdist",
   "pytest-split",
   "hypothesis>=6.148.9",
-  "z3-solver<4.15.4",  # 4.15.4 has a segfault when creating many z3.Context()
+  "z3-solver==5.1.0.0",
 ]
-testing_unit = ["tinygrad[testing_minimal]", "tqdm", "safetensors", "tabulate", "openai", "gguf>=0.18", "capstone"]
+testing_unit = ["tinygrad[testing_minimal]", "tqdm", "safetensors", "tabulate", "openai", "gguf>=0.19", "capstone"]
 testing = [
   "tinygrad[testing_unit]",
   "pillow",
@@ -126,7 +123,6 @@ do_not_mutate = [
   "tinygrad/nn/*",
   "tinygrad/renderer/*",
   "tinygrad/runtime/*",
-  "tinygrad/schedule/*",
   "tinygrad/uop/*",
   "tinygrad/viz/*",
   "tinygrad/device.py",
@@ -148,8 +144,12 @@ explicit_package_bases = true
 warn_unreachable = true
 warn_redundant_casts = true
 strict_equality = true
-# NOTE: had to comment this out to make mypy pass on both CI and OSX
-#warn_unused_ignores = true
+platform = "linux"
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = "tinygrad.runtime.autogen.*"
+warn_unused_ignores = false
 
 [[tool.mypy.overrides]]
 module = "extra.*"

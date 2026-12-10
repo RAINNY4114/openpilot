@@ -1,11 +1,9 @@
-from __future__ import annotations
 import time, functools, tinygrad.runtime.autogen.nv_regs
 from tinygrad.helpers import getenv, DEBUG, getbits, round_up
 from tinygrad.runtime.autogen import pci
-from tinygrad.runtime.support.memory import TLSFAllocator, MemoryManager, AddrSpace
+from tinygrad.runtime.support.memory import TLSFAllocator, MemoryManager, AddrSpace, MMIOInterface
 from tinygrad.runtime.support.nv.ip import NV_FLCN, NV_FLCN_COT, NV_GSP
 from tinygrad.runtime.support.system import PCIDevice
-from tinygrad.runtime.support.memory import MMIOInterface
 
 NV_DEBUG = getenv("NV_DEBUG", 0)
 
@@ -14,7 +12,6 @@ class NVReg:
 
   def __getitem__(self, idx:int): return NVReg(self.nvdev, self.base, self.off(idx), fields=self.fields)
 
-  def add_field(self, name:str, start:int, end:int): self.fields[name] = (start, end)
   def with_base(self, base:int): return NVReg(self.nvdev, base + self.base, self.off, self.fields)
 
   def read(self): return self.nvdev.rreg(self.base + self.off)
@@ -83,7 +80,8 @@ class NVDev:
     self.is_booting = False
 
     for ip in [self.flcn, self.gsp]: ip.init_sw()
-    for ip in [self.flcn, self.gsp]: ip.init_hw()
+    if self.flcn.init_hw(): return NVDev.__init__(self, pci_dev)
+    self.gsp.init_hw()
 
   def fini(self):
     for ip in [self.gsp, self.flcn]: ip.fini_hw()

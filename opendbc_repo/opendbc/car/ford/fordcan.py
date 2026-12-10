@@ -182,33 +182,12 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
   else:
     status = 0    # Off
 
-  values = {s: stock_values[s] for s in [
-    "HaDsply_No_Cs",
-    "HaDsply_No_Cnt",
-    "AccStopStat_D_Dsply",       # ACC stopped status message
-    "AccTrgDist2_D_Dsply",       # ACC target distance
-    "AccStopRes_B_Dsply",
-    "TjaWarn_D_Rq",              # TJA warning
-    "TjaMsgTxt_D_Dsply",         # TJA text
-    "IaccLamp_D_Rq",             # iACC status icon
-    "AccMsgTxt_D2_Rq",           # ACC text
-    "FcwDeny_B_Dsply",           # FCW disabled
-    "FcwMemStat_B_Actl",         # FCW enabled setting
-    "AccTGap_B_Dsply",           # ACC time gap display setting
-    "CadsAlignIncplt_B_Actl",
-    "AccFllwMde_B_Dsply",        # ACC follow mode display setting
-    "CadsRadrBlck_B_Actl",
-    "CmbbPostEvnt_B_Dsply",      # AEB event status
-    "AccStopMde_B_Dsply",        # ACC stop mode display setting
-    "FcwMemSens_D_Actl",         # FCW sensitivity setting
-    "FcwMsgTxt_D_Rq",            # FCW text
-    "AccWarn_D_Dsply",           # ACC warning
-    "FcwVisblWarn_B_Rq",         # FCW visible alert
-    "FcwAudioWarn_B_Rq",         # FCW audio alert
-    "AccTGap_D_Dsply",           # ACC time gap
-    "AccMemEnbl_B_RqDrv",        # ACC adaptive/normal setting
-    "FdaMem_B_Stat",             # FDA enabled setting
-  ]}
+  # Mirror every stock signal so the IPC sees an identical frame from us apart from the fields we
+  # deliberately override below. This message ID is shared with the IPMA, and on panda firmware that
+  # predates the static relay blocking both copies reach the cluster; any field mismatch between the
+  # two makes the whole ACC/FCW display flicker. Counter and checksum are left out on purpose (they
+  # are not transmitted on gas variants) so the packer owns them.
+  values = {k: v for k, v in stock_values.items() if k not in ("HaDsply_No_Cs", "HaDsply_No_Cnt")}
 
   values.update({
     "Tja_D_Stat": status,        # TJA status
@@ -224,6 +203,16 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
       "AccWarn_D_Dsply": 0,                                       # ACC warning
       "AccTGap_D_Dsply": hud_control.leadDistanceBars,            # Time gap
     })
+
+  # Suppress the stock IPC "碰撞预警不可用" / "Forward Collision Warning Not Available"
+  # message that the IPMA camera emits because it is isolated from the body CAN by panda.
+  # openpilot has its own FCW (EventName.fcw / model_fcw / planner_fcw), so the stock
+  # IPC status text is not authoritative. Set FcwMsgTxt to No_Text and clear FcwDeny so
+  # the cluster no longer shows the misleading "unavailable" banner.
+  # Only suppress the persistent text banner; keep the actual FCW visible/audio alert
+  # passthrough below intact so a real FCW event still flashes on the cluster.
+  values["FcwMsgTxt_D_Rq"] = 0  # No_Text -- do not show "Collision Warning Unavailable"
+  values["FcwDeny_B_Dsply"] = 0  # do not show "FCW disabled" banner
 
   # Forwards FCW alert from IPMA
   if fcw_alert:

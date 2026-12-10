@@ -69,7 +69,7 @@ ford 那套预烘 `.fnt`/`.png`，所以搬的是**策略**不是脚本。落地
 """
 import os
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.common.swaglog import cloudlog
 
@@ -124,9 +124,7 @@ def _build(path: str, cps: tuple[int, ...]):
   if not os.path.exists(path):
     return None
   try:
-    buf = rl.ffi.new("int[]", list(cps))
-    font = rl.load_font_ex(path, CJK_FONT_BASE_SIZE,
-                           rl.ffi.cast("int *", buf), len(cps))
+    font = rl.load_font_ex(path, CJK_FONT_BASE_SIZE, list(cps), len(cps))
   except Exception as e:
     cloudlog.warning(f"[ROADNAME_CJK] load_font_ex failed for {path}: {e!r}")
     return None
