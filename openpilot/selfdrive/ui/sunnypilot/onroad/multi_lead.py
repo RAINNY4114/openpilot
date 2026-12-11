@@ -127,6 +127,11 @@ SIZE_MAX = 54.0           # hard cap so a close lead never swallows the view
 PULSE_HZ = 2.2            # danger halo blink rate
 CLOSING_VREL = -4.0       # m/s, closing faster than this adds a chevron
 
+# [MULTI_LEAD_TEXTONLY_20261211] Numbers only. The halo, the car silhouette, the closing chevrons
+# and the range bar are all skipped -- they are what sat under the speed/distance label. The label
+# still uses sz/cy for its geometry, so the text stays exactly where it was on screen.
+SHOW_CAR_GRAPHICS = False
+
 # --- fallback source: MR76 (2026-12-06) ----------------------------------
 # The factory CCM/MRR stopped transmitting on 2026-12-05 19:29:15, so radard
 # publishes no radarTracks and this display went blank.  The add-on MR76 on
@@ -573,32 +578,33 @@ def draw_multi_lead(renderer, sm, radar_state, rect) -> bool:
     a = int(255 * alpha)
 
     # DANGER pulses; the ego lane is always filled more solidly than neighbours
-    if tier == TIER_DANGER:
-      pulse = 0.5 + 0.5 * math.sin(wall * 2.0 * math.pi * PULSE_HZ)
-    else:
-      pulse = 0.0
+    if SHOW_CAR_GRAPHICS:
+      if tier == TIER_DANGER:
+        pulse = 0.5 + 0.5 * math.sin(wall * 2.0 * math.pi * PULSE_HZ)
+      else:
+        pulse = 0.0
 
-    fill_a = int(a * (0.55 if lane == LANE_EGO else 0.32))
-    line_a = a
-    if tier == TIER_DANGER:
-      fill_a = int(fill_a * (0.70 + 0.45 * pulse))
-      line_a = int(a * (0.72 + 0.28 * pulse))
+      fill_a = int(a * (0.55 if lane == LANE_EGO else 0.32))
+      line_a = a
+      if tier == TIER_DANGER:
+        fill_a = int(fill_a * (0.70 + 0.45 * pulse))
+        line_a = int(a * (0.72 + 0.28 * pulse))
 
-    if tier == TIER_DANGER:
-      _draw_halo(cx, cy, sz, rgb, pulse, a)
+      if tier == TIER_DANGER:
+        _draw_halo(cx, cy, sz, rgb, pulse, a)
 
-    fill = rl.Color(rgb[0], rgb[1], rgb[2], fill_a)
-    line = rl.Color(min(255, rgb[0] + 20), min(255, rgb[1] + 20), min(255, rgb[2] + 20), line_a)
-    _draw_car_outline(cx, cy, sz, fill, line, thickness)
+      fill = rl.Color(rgb[0], rgb[1], rgb[2], fill_a)
+      line = rl.Color(min(255, rgb[0] + 20), min(255, rgb[1] + 20), min(255, rgb[2] + 20), line_a)
+      _draw_car_outline(cx, cy, sz, fill, line, thickness)
 
-    # closing fast -> chevrons above the car
-    if track.v < CLOSING_VREL:
-      _draw_closing_chevron(cx, cy, sz, rgb, a)
+      # closing fast -> chevrons above the car
+      if track.v < CLOSING_VREL:
+        _draw_closing_chevron(cx, cy, sz, rgb, a)
 
-    # range bar just under the car
-    bar_w = sz * 1.55
-    bar_y = cy + sz * 0.62
-    _draw_range_bar(cx, bar_y, bar_w, track.d, rgb, a)
+      # range bar just under the car
+      bar_w = sz * 1.55
+      bar_y = cy + sz * 0.62
+      _draw_range_bar(cx, bar_y, bar_w, track.d, rgb, a)
 
     # --- label: distance (large) + speed (small), placed above the car ------
     dist_txt = f"{track.d:.0f}m"
