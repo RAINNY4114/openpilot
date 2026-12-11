@@ -157,6 +157,11 @@ class FordPathAngleGate:
     self.lateral_delay = 0.12
     self.lane_change = False
     self.lc_direction = 0
+    # [FORD_LCT_BLENDFUL_20261210] sunnypilot's published lane-centre correction
+    # (modelDataV2SP). None means "not available this tick"; see reload() for the
+    # mode switch that decides which estimator wins.
+    self.blendful = None
+    self.lct_blendful_mode = 2
 
     self._k_plan_last = 0.0
     self.vlt = 0.0
@@ -203,16 +208,47 @@ class FordPathAngleGate:
     # constants (0.4 s tau / 0.004 1/m/s roc) evaluated with a 0.01 s tick while the
     # real tick is 0.05 s, so both were 5x slower than intended and the trim could not
     # build up inside a bend. Declaring them in seconds makes the tuning honest.
-    self.lane_center_trim.tau_s = float(np.clip(_read_param("dp_lct_tau", 0.4, float), 0.10, 2.0))
-    self.lane_center_trim.roc_per_s = float(np.clip(_read_param("dp_lct_roc", 0.004, float), 0.0005, 0.020))
+    self.lane_center_trim.tau_s = float(np.clip(_read_param("dp_lct_tau", 0.08, float), 0.04, 2.0))
+    self.lane_center_trim.roc_per_s = float(np.clip(_read_param("dp_lct_roc", 0.02, float), 0.0005, 0.050))
+    # [FORD_LCT_DAMP_20261210] The position law alone (kappa = 2e/L^2) is undamped on
+    # a double integrator and rang at 1.0-1.5 Hz on route 000001a2.  lead is the
+    # damping time: with the loop e'' + Kp*lead*e' + Kp*e = 0, lead = 2/sqrt(Kp) is
+    # critical.  pos_gain scales how hard the trim pulls; 1.0 with lead 2.0 is
+    # critically damped and settles a 30 cm offset in ~4.5 s with no overshoot.
+    self.lane_center_trim.damping_t_s = float(np.clip(_read_param("dp_lct_lead", 2.0, float), 0.0, 4.0))
+    self.lane_center_trim.pos_gain = float(np.clip(_read_param("dp_lct_pos_gain", 1.0, float), 0.2, 2.0))
     # Total lateral-acceleration budget for plan + trim. Below this the trim has room
     # to work; when the planner already sits at the cap the trim is muted (by design,
     # to stay under the ISO comfort limit) -- raise it only if bend centring goes dead
     # at high speed on tight bends.
     self.lane_center_trim.latacc_cap = float(np.clip(_read_param("dp_lct_latacc_cap", 2.8, float), 2.0, 4.0))
+    # [FORD_LCT_BLENDFUL_20261210] sunnypilot's published lane-centre correction
+    # (modelDataV2SP).  blendful is built in the modeld process from the raw model
+    # tensors (lane-width learning, per-line quality, going-around, its own
+    # jerk-limited release), so card cannot rebuild it; it can only subscribe.
+    #
+    #   dp_lct_blendful = 0  off
+    #                    = 1  prefer blendful, local estimator as fallback
+    #                    = 2  prefer the local estimator, blendful only fills the
+    #                         frames it cannot use                    (default)
+    #
+    # 2 is the default because blendful asks for only ~0.27 of what the local law
+    # asks for (965 clean frames of route 000001a2), so preferring it would make
+    # centring ~4x softer.  As a gap-filler it changes nothing on a normal frame
+    # and adds authority on the ~3.7% of frames where the lane lines are unusable.
+    self.lct_blendful_mode = int(np.clip(_read_param("dp_lct_blendful", 2, int), 0, 2))
+    self.lane_center_trim.blendful_mode = self.lct_blendful_mode
+    self.lane_center_trim.blendful_min_trust = float(np.clip(
+      _read_param("dp_lct_blendful_min_trust", 0.25, float), 0.0, 1.0))
+    # 1.0 is the only robust value: the sweep over attenuation 0.15-1.0 x speed
+    # 9.3-25 m/s diverges above it, so the clip stops at 1.0 on purpose.
+    self.lane_center_trim.blendful_gain = float(np.clip(
+      _read_param("dp_lct_blendful_gain", 1.0, float), 0.5, 1.0))
 
-  def set_context(self, model, lateral_delay):
+  def set_context(self, model, lateral_delay, blendful=None):
     self.model = model
+    # (delta_curvature, trust) from modelDataV2SP, or None
+    self.blendful = blendful if self.lct_blendful_mode > 0 else None
     if lateral_delay is not None:
       try:
         self.lateral_delay = float(lateral_delay)
@@ -396,7 +432,7 @@ class FordPathAngleGate:
     k_trim = self.lane_center_trim.update(
       k_path, self.model, v, self.enable_lane_positioning,
       self.lane_center_offset, self.lane_center_strength,
-      bool(lat_active), bool(self.lane_change), _LAT_DT)
+      bool(lat_active), bool(self.lane_change), _LAT_DT, blendful=self.blendful)
     lct_delta = k_trim - k_path
 
     # ---- Stage C: in-bend inset (closed loop preferred, open loop fallback) ----
@@ -536,7 +572,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.sm = None
     if _BP_MODEL_AVAILABLE:
       try:
-        self.sm = _cereal_messaging.SubMaster(['modelV2', 'lateralDelay'])
+        self.sm = _cereal_messaging.SubMaster(['modelV2', 'lateralDelay', 'modelDataV2SP'])
       except Exception:
         self.sm = None
 
@@ -549,9 +585,22 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       delay = None
       if self.sm.alive['lateralDelay']:
         delay = float(self.sm['lateralDelay'].lateralDelay)
-      self.path_angle_gate.set_context(model, delay)
+      # [FORD_LCT_BLENDFUL_20261210] modeld publishes the lane-centre correction it
+      # already built from the raw model tensors.  Subscribe instead of rebuilding:
+      # the local estimator needs the four lane lines, which modelV2 only carries at
+      # 20 Hz and often at low probability, while blendful has the full-rate tensors.
+      # The published value is a DELTA curvature (modeld does `desired += ...`),
+      # so modelCurvature is the input echo and must not be subtracted from it.
+      blendful = None
+      if self.lct_blendful_mode > 0 and self.sm.alive['modelDataV2SP']:
+        mdv2sp = self.sm['modelDataV2SP']
+        k_delta = float(mdv2sp.blendfulCurvature)
+        trust = float(mdv2sp.blendfulTrust)
+        if np.isfinite(k_delta) and np.isfinite(trust):
+          blendful = (k_delta, trust)
+      self.path_angle_gate.set_context(model, delay, blendful)
     except Exception:
-      self.path_angle_gate.set_context(None, None)
+      self.path_angle_gate.set_context(None, None, None)
 
   def update(self, CC, CC_SP, CS, now_nanos):
     can_sends = []

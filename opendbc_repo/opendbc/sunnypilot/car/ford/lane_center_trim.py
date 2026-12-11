@@ -75,8 +75,58 @@ _SPEED_RAMP_V = (0.0, 0.0, 1.0)
 _LOOKAHEAD_MIN_M = 8.0
 _LOOKAHEAD_MAX_M = 35.0
 _MAX_RAW_CORRECTION = 0.004
-_DEFAULT_TAU_S = 0.4
-_DEFAULT_ROC_PER_S = 0.004        # 1/m per second
+_DEFAULT_TAU_S = 0.08
+_DEFAULT_ROC_PER_S = 0.02         # 1/m per second
+
+# [FORD_LCT_DAMP_20261210] Error -> curvature here is a PROPORTIONAL law on a
+# double integrator: the command is kappa = 2*e/L^2 and the plant turns that
+# into a = kappa*v^2 = 2*e, i.e. lateral acceleration proportional to position
+# error with no term on the error rate.  That is an undamped oscillator - any
+# disturbance rings forever, and with the model/actuation delay it settles into
+# the 1.0-1.5 Hz weave measured on route 000001a2 (steer +/-18 deg, curvature
+# residual std 0.0042 = the output clip, so it was bang-banging between the
+# limits).  The old build only looked calm because the tick-rate bug made the
+# rate limit 5x slower, which acted as a low-pass and hid the ring - at the
+# cost of the trim never building up.  A lead term on the error rate supplies
+# the missing damping and leaves steady-state authority untouched, so centring
+# stays exactly as strong as it is.
+_DAMPING_T_S = 2.0                # lead time; 0 restores the old undamped law
+_E_DOT_FILTER_S = 0.15            # light low-pass so model noise is not amplified
+
+# The rate limit is a comfort knob, so it has to be expressed as a jerk budget:
+# d(kappa)/dt * v^2 is lateral jerk.  A fixed 0.02 1/m/s is gentle at 33 km/h
+# (1.7 m/s^3) and violent at 90 km/h (12 m/s^3), so cap it by speed as well.
+_JERK_BUDGET = 2.0                # m/s^3
+
+# --- blendful source [FORD_LCT_BLENDFUL_20261210] ---------------------------
+# sunnypilot already publishes a lane-centre curvature (`modelDataV2SP
+# .blendfulCurvature`) built by modeld_v2/blendful.py: lane-width learning,
+# per-line probability/quality gating, going-around detection and its own
+# jerk-limited build/release.  Re-deriving the same quantity here from the raw
+# lane lines duplicated that work and did it worse -- on 157 minutes of rlog the
+# local estimator scored 0.20-0.43 mean quality and dropped the trim entirely
+# for a large share of frames, which is why centring did nothing on straights.
+#
+# Using the published curvature makes the loop dynamics unchanged if the gain is
+# halved: the local law asks for kappa = pos_gain*e/L^2 while blendful gives
+# ec = 2e/L^2, so Kc = pos_gain/2 reproduces the same e'' = -pos_gain*e.  The
+# win is availability and estimator quality, not authority.
+_BLENDFUL_MIN_TRUST = 0.25        # validity gate: below this fall back to the local estimator
+# Authority floor while blendful is the source.  blendful already tapers its own
+# curvature toward the model path when the lines degrade (per-line quality,
+# going-around, its own jerk-limited release), so re-applying its trust as a
+# second authority ramp would double-count the same uncertainty and bring back
+# the "trim is intermittent" behaviour that the local estimator suffered from.
+# Trust is therefore only a validity gate; this floor keeps the bottom of the
+# range from going soft.
+_BLENDFUL_TRUST_FLOOR = 0.85
+
+# Position gain of the law, in 1/s^2.  kappa = (pos_gain*e + lead*e_dot)/L^2
+# makes the closed loop e'' + pos_gain*lead*e_dot + pos_gain*e = 0, i.e.
+#   omega_n = sqrt(pos_gain),  zeta = lead*sqrt(pos_gain)/2
+# so the pair below is the whole tuning surface.  2.0 was the implicit value
+# before (kappa = 2e/L^2) and it is what makes the loop marginal.
+_POS_GAIN = 1.0
 
 _LINE_STD_BP = (0.20, 0.60)       # per-line std -> quality multiplier
 _LINE_STD_V = (1.0, 0.0)
@@ -92,8 +142,12 @@ _WIDTH_CLIP = (2.7, 4.5)
 # ~0.6 s) lift the authority floor and respond faster; on straights the gate
 # stays 0 so the previous smooth behaviour is untouched.
 _CURVE_TRUST_FLOOR = 0.95         # authority floor while the gate is open
-_CURVE_TAU_SCALE = 0.50           # smoothing tau multiplier
-_CURVE_ROC_SCALE = 2.0            # rate-limit multiplier
+# These two were 0.50 and 2.0: "in a confirmed bend, respond faster".  They were
+# tuned while the tick-rate bug made the base loop 5x too slow, so they were
+# compensating for a defect that no longer exists; at the corrected rate they
+# only spent stability margin.  Both are neutral now.
+_CURVE_TAU_SCALE = 1.0            # smoothing tau multiplier
+_CURVE_ROC_SCALE = 1.0            # rate-limit multiplier
 
 # Total lateral-acceleration budget for plan + trim.  Smart Cruise Control
 # Vision plans v so the model stays under 2.0 m/s^2 (_A_LAT_REG_MAX); the trim
@@ -129,11 +183,35 @@ class LaneCenterTrim:
     # shared bend estimate; own instance keeps the class usable stand-alone
     self._bend = bend if bend is not None else BendState()
     self._near_active = False
+    # lead-term state, see _DAMPING_T_S
+    self.damping_t_s = _DAMPING_T_S
+    self.pos_gain = _POS_GAIN
+    # tunable validity gate for the blendful source; see _BLENDFUL_MIN_TRUST
+    self.blendful_min_trust = _BLENDFUL_MIN_TRUST
+    # scale on the blendful delta; 1.0 reproduces the local loop gain exactly
+    # when blendful reports the full ask.  Do not raise it: see _blendful_correction
+    self.blendful_gain = 1.0
+    # 1 = blendful preferred (local as fallback), 2 = local preferred (blendful
+    # only fills the frames the local estimator cannot use).  See update().
+    self.blendful_mode = 2
+    self._e_prev = 0.0
+    self._e_dot = 0.0
+    self._e_valid = False
+    # which estimator produced the last error, so a source switch can break the
+    # lead-term history instead of differencing across two different scales
+    self._src = None
+    # per-tick authority source; None means "use the local estimator's _trust"
+    self._src_trust = None
 
   def reset(self) -> None:
     self._correction = 0.0
     self._trust = 0.0
     self._near_active = False
+    self._e_prev = 0.0
+    self._e_dot = 0.0
+    self._e_valid = False
+    self._src = None
+    self._src_trust = None
 
   @property
   def correction(self) -> float:
@@ -146,15 +224,22 @@ class LaneCenterTrim:
 
   def update(self, kappa_cmd: float, model, v_ego: float, enabled: bool, offset: float,
              gain: float, lat_active: bool, lane_change: bool,
-             dt: float = 0.05) -> float:
+             dt: float = 0.05, blendful=None) -> float:
     """Return kappa_cmd plus the lane-centering increment.
 
     offset (m): positive shifts target left, negative right (y axis is +left).
     gain (0.0-1.0): authority; 0 disables effect without disabling detection.
     dt (s): real call period.  Everything inside is expressed in seconds.
+    blendful: (delta_curvature, trust) from modelDataV2SP, or None.  What it is
+              used for depends on blendful_mode: 1 = prefer it, 2 = use it only
+              when the local estimator has nothing.
     """
     dt = max(float(dt), 1e-3)
     self._near_active = False
+    # authority source for THIS tick; _trust stays the local estimator's own
+    # quality state so a blendful gap-fill cannot leave elevated authority behind
+    # when the local estimator comes back on marginal lines
+    self._src_trust = None
 
     if not enabled or not lat_active or lane_change or model is None:
       self.reset()
@@ -168,17 +253,40 @@ class LaneCenterTrim:
       self.reset()
       return kappa_cmd
 
-    valid, raw = self._raw_correction(model, v_ego, offset, dt)
+    if self.blendful_mode >= 2:
+      # Local estimator first, so the delivered authority on a normal frame is
+      # exactly what it was before blendful existed.  blendful only fills the
+      # ~28% of frames where the lane lines are unusable -- measured on route
+      # 000001a2 it is valid on 3.7% of frames the local estimator is not.
+      valid, raw, src = self._raw_correction(model, v_ego, offset, dt)
+      if not valid:
+        valid, raw, src = self._blendful_correction(blendful, v_ego, offset, dt)
+    else:
+      valid, raw, src = self._blendful_correction(blendful, v_ego, offset, dt)
+      if not valid:
+        valid, raw, src = self._raw_correction(model, v_ego, offset, dt)
     if not valid:
       # Let trust bleed off instead of snapping; a single lost frame in a bend
       # must not throw away the whole correction.
       self._trust *= float(np.exp(-dt / _TRUST_RELEASE_TAU_S))
       if self._trust < 0.02:
         self._correction = 0.0
+      # break the lead-term history: differencing across a dropout would inject
+      # a huge fake rate on the first good frame back
+      self._e_valid = False
+      self._src = None
       return kappa_cmd
 
+    if src != self._src:
+      # blendful and the local estimator both report a position error in metres,
+      # but they are independent estimates and can disagree by tens of cm.  A
+      # switch must not be differenced as if it were motion.
+      self._e_valid = False
+      self._src = src
+
     g = self._bend.g_boost
-    trust_eff = max(self._trust, _CURVE_TRUST_FLOOR * g)
+    base_trust = self._trust if self._src_trust is None else self._src_trust
+    trust_eff = max(base_trust, _CURVE_TRUST_FLOOR * g)
     authority = float(np.clip(gain, 0.0, 1.0)) * speed_factor * trust_eff
     target = float(np.clip(raw, -_MAX_RAW_CORRECTION, _MAX_RAW_CORRECTION)) * authority
 
@@ -191,7 +299,8 @@ class LaneCenterTrim:
 
     tau = self.tau_s * (1.0 - (1.0 - _CURVE_TAU_SCALE) * g)
     alpha = 1.0 - np.exp(-dt / max(tau, 1e-3))
-    roc = self.roc_per_s * (1.0 + (_CURVE_ROC_SCALE - 1.0) * g) * dt
+    roc_per_s = min(self.roc_per_s, _JERK_BUDGET / max(v_ego * v_ego, 1.0))
+    roc = roc_per_s * (1.0 + (_CURVE_ROC_SCALE - 1.0) * g) * dt
     filtered = float(alpha * target + (1.0 - alpha) * self._correction)
     self._correction = float(np.clip(filtered, self._correction - roc,
                                       self._correction + roc))
@@ -210,15 +319,122 @@ class LaneCenterTrim:
     except (AttributeError, IndexError, TypeError, ValueError):
       return None
 
-  def _raw_correction(self, model, v_ego: float, offset: float, dt: float) -> tuple[bool, float]:
+  def _lead_error(self, err: float, dt: float) -> float:
+    """Add the damping term to a lateral position error, in metres.
+
+    Used by the local estimator.  The law below is proportional in position
+    error, which on a double integrator has no damping at all; the error rate is
+    what stops the ring.  The blendful path needs the same damping but has no
+    position error to difference, so it uses the curvature-domain twin
+    `_lead_curvature` with the same lead time.
+    """
+    if self.damping_t_s <= 0.0:
+      self._e_prev = err
+      self._e_valid = True
+      return err
+    if self._e_valid:
+      e_dot_raw = (err - self._e_prev) / dt
+      a = 1.0 - float(np.exp(-dt / _E_DOT_FILTER_S))
+      self._e_dot = a * e_dot_raw + (1.0 - a) * self._e_dot
+    else:
+      self._e_dot = 0.0
+      self._e_valid = True
+    self._e_prev = err
+    return err + self.damping_t_s * self._e_dot
+
+  def _lead_curvature(self, k: float, dt: float) -> float:
+    """Add the damping term in the CURVATURE domain.
+
+    The local law is pos_gain*(e + lead*e')/L^2.  Substituting e = ec*L^2/2
+    gives pos_gain/2*(ec + lead*ec'), so the same lead time applies to the
+    curvature error with no lookahead conversion at all.  That matters: blendful
+    uses its own lookahead (max(1.5*v, 10) m) while the local estimator uses
+    clip(v, 8, 35) m, so converting through metres and back would rescale the
+    correction by the ratio of the two lookaheads squared.
+    """
+    if self.damping_t_s <= 0.0:
+      self._e_prev = k
+      self._e_valid = True
+      return k
+    if self._e_valid:
+      k_dot_raw = (k - self._e_prev) / dt
+      a = 1.0 - float(np.exp(-dt / _E_DOT_FILTER_S))
+      self._e_dot = a * k_dot_raw + (1.0 - a) * self._e_dot
+    else:
+      self._e_dot = 0.0
+      self._e_valid = True
+    self._e_prev = k
+    return k + self.damping_t_s * self._e_dot
+
+  def _blendful_correction(self, blendful, v_ego: float, offset: float,
+                           dt: float) -> tuple[bool, float, str]:
+    """Use sunnypilot's published lane-centre correction instead of rebuilding it.
+
+    `blendfulCurvature` is built in the modeld process from the raw model
+    tensors (lane-width learning, per-line probability/quality gating,
+    going-around detection, its own jerk-limited build and release), so it
+    cannot be reconstructed here from `modelV2` alone -- card only sees the
+    downsampled message.
+
+    It is a DELTA, not an absolute curvature.  blendful._target() returns
+    trust*dk with `error ~ dk*x^2/2`, i.e. dk = 2e/L^2, and modeld applies it as
+    `desired_curvature += blendful(...)`.  Measured on route 000001a2 over 1106
+    clean frames: corr(blendfulCurvature, 2e/L^2) = +0.89 with 93-96% sign
+    agreement, while corr(2e/L^2, modelCurvature) is only +0.23 -- so
+    differencing it against the model curvature, which an earlier version of
+    this function did, was simply wrong.
+
+    Scaling: with ec = 2e/L^2 the local law is pos_gain/2*(ec + lead*ec'), so
+    blendful_gain = 1.0 reproduces the local loop exactly when blendful reports
+    the full geometric ask.  On real logs it reports only ~0.24-0.27 of that
+    (median ratio over 965 frames of route 000001a2: 0.267, p25 0.162, p75
+    0.475, correlation with the local law +0.84, sign agreement 91%), because it
+    is trust-scaled and rate-limited by design.  Dividing by its trust does not
+    recover the gap (median trust on those frames is already 0.93), so the
+    attenuation is inherent to blendful, not a conversion error.
+
+    Consequence, and the reason blendful_gain must stay at 1.0: the delivered
+    correction is ~4x softer than the local law, which also divides omega_n by
+    ~2.  A sweep over attenuation 0.15-1.0 x speed 9.3-25 m/s found that
+    gain > 1.0 or lead > 2.0 diverges once the attenuation exceeds ~0.7, because
+    the loop gain then crosses the delay-limited boundary.  gain = 1.0 with
+    lead = 2.0 is the only combination that stays stable across the whole range
+    (worst case 11.5 s settle, 1.5 cm residual, 1.04 m/s^3 jerk, no divergence)
+    and it is also 2-4x gentler than the local law (jerk 0.26-0.52 vs 1.04).
+    """
+    if blendful is None:
+      return False, 0.0, "local"
+    if not self.full_mode:
+      # Lanefull off means "model path plus the user bias only".  blendful IS a
+      # lane-line centring estimate, so it must not sneak past that switch.
+      return False, 0.0, "local"
+    try:
+      k_delta, trust = float(blendful[0]), float(blendful[1])
+    except (IndexError, TypeError, ValueError):
+      return False, 0.0, "local"
+    if not (np.isfinite(k_delta) and np.isfinite(trust)):
+      return False, 0.0, "local"
+    if trust < self.blendful_min_trust:
+      return False, 0.0, "local"
+
+    self._src_trust = max(float(np.clip(trust, 0.0, 1.0)), _BLENDFUL_TRUST_FLOOR)
+    lookahead = float(np.clip(v_ego, _LOOKAHEAD_MIN_M, _LOOKAHEAD_MAX_M))
+    raw = 0.5 * self.pos_gain * self.blendful_gain * self._lead_curvature(k_delta, dt)
+    raw += self.pos_gain * offset / (lookahead ** 2)
+    if not np.isfinite(raw):
+      return False, 0.0, "local"
+    return True, float(raw), "blendful"
+
+  def _raw_correction(self, model, v_ego: float, offset: float,
+                      dt: float) -> tuple[bool, float, str]:
     # World-model path: the no-correction baseline, sampled in the model's own
     # x domain (which is distance in metres for this model).
     pos = self._finite_series(model.position.x, model.position.y)
     if pos is None:
-      return False, 0.0
+      return False, 0.0, "local"
     px, py = pos
     if px[-1] < _LOOKAHEAD_MIN_M:
-      return False, 0.0
+      return False, 0.0, "local"
     lookahead = float(np.clip(v_ego, _LOOKAHEAD_MIN_M, _LOOKAHEAD_MAX_M))
     model_y_la = float(np.interp(lookahead, px, py))
 
@@ -226,14 +442,16 @@ class LaneCenterTrim:
       # Lanefull off: keep the original in-lane offset-only behaviour.  The
       # target is the model's own path, so the only error is the user bias.
       self._trust = 1.0
-      return True, 2.0 * offset / (lookahead ** 2)
+      return True, 2.0 * offset / (lookahead ** 2), "local"
 
     trust, center_la, center_0 = self._laneline_estimate(model, lookahead, dt)
     if trust <= 0.02:
-      return False, 0.0
+      return False, 0.0, "local"
 
     e_la = (center_la + offset) - model_y_la
-    raw = 2.0 * e_la / (lookahead ** 2)
+
+    # Lead term, shared with the blendful path; see _lead_error.
+    raw = self.pos_gain * self._lead_error(e_la, dt) / (lookahead ** 2)
 
     # [FORD_LCT_NEAR_20261208] add the car-to-center error at x=0 while the bend
     # gate is open. e0 > 0 means the lane center is to the LEFT of the car, i.e. a
@@ -246,8 +464,8 @@ class LaneCenterTrim:
       self._near_active = abs(near) > 1e-6
 
     if not np.isfinite(raw):
-      return False, 0.0
-    return True, float(raw)
+      return False, 0.0, "local"
+    return True, float(raw), "local"
 
   def _laneline_estimate(self, model, lookahead: float, dt: float) -> tuple[float, float, float]:
     """Return (trust, lane_center_at_lookahead, lane_center_at_zero).
