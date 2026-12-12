@@ -59,6 +59,19 @@ IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
 # /data/ford_params tree the rest of the Ford tuning uses.
 _PARAM_DIR = "/data/ford_params"
 
+# [LOCATIOND_DEBOUNCE_20261212] `deviceMotion.inputsOK` folds in calibrationd's
+# extrinsicsCalibration, whose `valid` flag is just `sm.all_checks()` on cameraOdometry. A few
+# dropped cameraOdometry frames -- a big-model load stalls modeld for a moment -- flip that flag
+# for a whole 250 ms slot at 4 Hz, and locationd then reports inputsOK=false for ~1 s. That used
+# to surface straight away as "locationd Temporary Error". Require it to persist.
+LOCATIOND_BAD_DEBOUNCE_S = 2.0
+
+# [MODEL_LAG_STARTUP_20261209] frameDropPerc is a sliding window, so it always starts high after
+# modeld loads and needs ~20 s to settle under 1%. Enabling inside that window tripped
+# modeldLagging and kicked the driver straight back out. Give the small model the same grace the
+# big model already gets.
+MODEL_LAG_STARTUP_SEC_DEFAULT = 25.0
+
 
 def _ford_num(key: str, default: float, lo: float, hi: float) -> float:
   try:
@@ -101,6 +114,10 @@ class SelfdriveD:
     self.big_model_failed = False
     self.big_model_ready_t = 0.
     self.big_model_warmup_sec = _ford_num("BigModelWarmupSec", 12.0, 5.0, 60.0)
+
+    self.startup_t = time.monotonic()
+    self.model_lag_startup_sec = _ford_num("ModelLagStartupSec", MODEL_LAG_STARTUP_SEC_DEFAULT, 0.0, 60.0)
+    self.locationd_bad_since: float | None = None
 
     # Setup sockets
     self.pm = messaging.PubMaster(['selfdriveState', 'onroadEvents'] + ['selfdriveStateSP', 'onroadEventsSP'])
@@ -483,8 +500,17 @@ class SelfdriveD:
       # the defaults of a message that was never received are not a localizer failure
       if self.sm.seen['deviceMotion'] and not self.sm['deviceMotion'].posenetOK:
         self.events.add(EventName.posenetInvalid)
-      if self.sm.seen['deviceMotion'] and not self.sm['deviceMotion'].inputsOK:
-        self.events.add(EventName.locationdTemporaryError)
+      if self.sm.seen['deviceMotion']:
+        # Debounced: a stalled cameraOdometry only costs one 250 ms calibration slot, but locationd
+        # holds inputsOK=false for about a second afterwards. Report only what persists.
+        if self.sm['deviceMotion'].inputsOK:
+          self.locationd_bad_since = None
+        else:
+          now = time.monotonic()
+          if self.locationd_bad_since is None:
+            self.locationd_bad_since = now
+          elif now - self.locationd_bad_since >= LOCATIOND_BAD_DEBOUNCE_S:
+            self.events.add(EventName.locationdTemporaryError)
       if (self.sm.seen['vehicleParameters'] and not self.sm['vehicleParameters'].valid and cal_status == log.ExtrinsicsCalibration.Status.calibrated and
           not TESTING_CLOSET and (not SIMULATION or REPLAY)):
         self.events.add(EventName.paramsdTemporaryError)
@@ -533,7 +559,11 @@ class SelfdriveD:
 
     # TODO: fix simulator
     if not SIMULATION or REPLAY:
-      if self.sm['modelV2'].frameDropPerc > 1 and not big_model_settling:
+      # A hard stall (>=20% dropped) still fires immediately; the grace window only silences the
+      # 1% sliding-window noise that every cold start produces for the first ~20 s.
+      startup_settling = (time.monotonic() - self.startup_t) < self.model_lag_startup_sec
+      drop = self.sm['modelV2'].frameDropPerc
+      if drop > 1 and (drop >= 20.0 or (not big_model_settling and not startup_settling)):
         self.events.add(EventName.modeldLagging)
 
     # mute canBusMissing event if in Park, as it sometimes may trigger a false alarm with MADS in Paused state

@@ -537,11 +537,25 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT):
           m = None
           # Only a sticky timeout is worth a reset: a missing device, a dead link or a bad pkl
           # fails identically the second time and just costs the driver the extra seconds.
-          if attempt or not _egpu_sticky_timeout(e) or not reset_egpu():
+          if attempt or not _egpu_sticky_timeout(e):
             raise
-          _egpu_diag("load_reset", err=repr(e), elapsed=round(time.monotonic() - st, 1))
-          cloudlog.error(f"egpu: sticky link timeout after {time.monotonic() - st:.1f}s "
-                         f"({e!r}); reset the card, loading again")
+          if reset_egpu():
+            _egpu_diag("load_reset", err=repr(e), elapsed=round(time.monotonic() - st, 1))
+            cloudlog.error(f"egpu: sticky link timeout after {time.monotonic() - st:.1f}s "
+                           f"({e!r}); reset the card, loading again")
+            continue
+          # [EGPU_REENUMLOAD_20261212] The register reset goes *over* the USB link, so once a
+          # control transfer has timed out the reset cannot work either -- it just waits out its
+          # own timeouts. On 2026-12-12 09:5x exactly that happened: the reset failed, the code
+          # raised, and the drive ran on the small model with the card still enumerated. Making
+          # the controller re-discover the port is the only move that can put it back, and the
+          # load only ever happens at ignition with the car parked, so blocking here is safe.
+          _egpu_diag("load_reenum", err=repr(e), elapsed=round(time.monotonic() - st, 1))
+          cloudlog.error(f"egpu: reset failed after {time.monotonic() - st:.1f}s ({e!r}); "
+                         f"re-enumerating the port, loading again")
+          if usb_reenumerate(timeout=12.0):
+            continue
+          raise
     except BaseException as e:  # ExceptionGroup included; the small model must still start
       slot["err"] = e
       # Report BEFORE logging: cloudlog's traceback formatting and tinygrad's teardown both
@@ -581,6 +595,13 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT):
                    f"({reason}): {err!r}; small model takes over, no onroad cycle")
     _egpu_diag("load_fail", err=repr(err), elapsed=round(time.monotonic() - st, 1),
                link_dead=dead, retry=False)
+    if err is None:
+      # [EGPU_REENUMLOAD_20261212] The loader never reported back, so tinygrad is wedged on the
+      # link and this drive is lost either way. Kick off a re-enumeration in the background so the
+      # card is back on the bus for the next ignition instead of staying dark until the dock is
+      # physically unplugged. Async: modelV2 has to start now.
+      cloudlog.warning("egpu: loader wedged, re-enumerating in the background for the next boot")
+      usb_reenumerate_async(timeout=10.0)
   else:
     _egpu_diag("load_ok", elapsed=round(time.monotonic() - st, 1))
   return model

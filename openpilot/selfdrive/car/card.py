@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import time
+import inspect
 import threading
 
 import openpilot.cereal.messaging as messaging
@@ -124,6 +125,13 @@ class Car:
       self.RI = RI
 
     self.CP.alternativeExperience = 0
+    # [RADAR_VEGO_20261212] Ford's radar interface takes vEgo so it can tell when the MR76 scan
+    # index stops cycling (parked, or crawling below MRR_SCAN_MIN_VEGO). The base signature has no
+    # such argument, so probe once and only pass it to the interfaces that accept it.
+    try:
+      self._ri_wants_vego = 'v_ego' in inspect.signature(self.RI.update).parameters
+    except (TypeError, ValueError):
+      self._ri_wants_vego = False
     # mads
     set_alternative_experience(self.CP, self.CP_SP, self.params)
     set_car_specific_params(self.CP, self.CP_SP, self.params)
@@ -176,6 +184,16 @@ class Car:
     self.params.put("CarParamsSPCache", cp_sp_bytes)
     self.params.put("CarParamsSPPersistent", cp_sp_bytes)
 
+    # [FORD_FCW_STARTUP_20261211] Arm pandad's car safety mode now, not in the first
+    # controls_update. The Ford relay table statically blocks the IPMA's ACCDATA_3, and that table
+    # only exists once panda is in the car's safety mode. Until then the IPMA's "collision warning
+    # unavailable" frame reaches the IPC at 5 Hz from t=0.14 s (measured on the 2026-12-11 drives),
+    # and our own 50 Hz No_Text frame cannot start before selfdrived's 6 s init timeout -- so this
+    # is the only lever that closes part of that window. Safe for Ford: CarInterface.init() is the
+    # base no-op, so nothing needs panda in ELM327 mode after the FW query above.
+    if self.CP.carFingerprint.startswith('FORD_'):
+      self.params.put_bool("ControlsReady", True, block=True)
+
     self.v_cruise_helper = VCruiseHelper(self.CP, self.CP_SP)
 
     self.is_metric = self.params.get_bool("IsMetric")
@@ -195,7 +213,8 @@ class Car:
     CS_SP = convert_to_capnp(CS_SP)
 
     # Update radar tracks from CAN
-    RD: structs.RadarDataT | None = self.RI.update(can_list)
+    RD: structs.RadarDataT | None = (self.RI.update(can_list, CS.vEgo) if self._ri_wants_vego
+                                     else self.RI.update(can_list))
 
     self.sm.update(0)
 
