@@ -553,7 +553,10 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT):
           _egpu_diag("load_reenum", err=repr(e), elapsed=round(time.monotonic() - st, 1))
           cloudlog.error(f"egpu: reset failed after {time.monotonic() - st:.1f}s ({e!r}); "
                          f"re-enumerating the port, loading again")
-          if usb_reenumerate(timeout=12.0):
+          # --force: a brown-out makes the dock read as "no cable" on extcon, and the helper
+          # skips by default when it sees neither a device nor a cable -- which is exactly the
+          # state we are trying to recover from here.
+          if usb_reenumerate(timeout=12.0, force=True):
             continue
           raise
     except BaseException as e:  # ExceptionGroup included; the small model must still start
