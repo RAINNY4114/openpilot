@@ -1,4 +1,6 @@
 import colorsys
+import os
+import time
 import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass, field
@@ -8,7 +10,7 @@ from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
 from openpilot.system.ui.widgets import Widget
 
 from openpilot.selfdrive.ui.sunnypilot.onroad.model_renderer import ChevronMetrics, ModelRendererSP
-from openpilot.selfdrive.ui.sunnypilot.onroad.multi_lead import draw_multi_lead
+from openpilot.selfdrive.ui.sunnypilot.onroad.multi_lead import PARAM_DIRS, draw_multi_lead
 
 CLIP_MARGIN = 500
 MIN_DRAW_DISTANCE = 10.0
@@ -20,6 +22,50 @@ STOCK_PATH_GRADIENT = Gradient(
   colors=[rl.Color(13, 248, 122, 102), rl.Color(114, 255, 92, 89), rl.Color(114, 255, 92, 0)],
   stops=[0.0, 0.5, 1.0],
 )
+
+# [FORD_LEAD_BOX_20261211] Occupancy box around the lead vehicle, ported from openpilot-lz/ford
+# (`_update_lead_box`). It is NOT a pixel-accurate vision bbox: two points at +/- half_width_m
+# around the lead's lateral offset are pushed through the same car-space transform as the path, so
+# the box lands wherever the renderer already thinks that distance looks like. Radar first,
+# modelV2.leadsV3 as the fallback -- the stock CCM/MRR is gone on this car and radard can go quiet.
+FORD_LEAD_BOX_HALF_WIDTH_NEAR = 1.20    # m, used at FORD_LEAD_BOX_FULL_M
+FORD_LEAD_BOX_HALF_WIDTH_FAR = 1.40     # m, used at FORD_LEAD_BOX_START_M
+FORD_LEAD_BOX_HEIGHT_RATIO_NEAR = 0.70  # height = width * ratio, so the box stays car-shaped
+FORD_LEAD_BOX_HEIGHT_RATIO_FAR = 0.62
+FORD_LEAD_BOX_SMOOTH_NEAR = 0.55        # exponential smoothing, lower = snappier
+FORD_LEAD_BOX_SMOOTH_FAR = 0.85
+FORD_LEAD_BOX_START_M = 130.0           # beyond this the box is fully faded out
+FORD_LEAD_BOX_FULL_M = 30.0             # inside this it is fully on
+FORD_LEAD_BOX_TTC_START_S = 5.0
+FORD_LEAD_BOX_TTC_FULL_S = 2.5
+FORD_LEAD_BOX_MODEL_PROB = 0.55         # leadsV3 fallback confidence
+FORD_LEAD_BOX_RGB_FAR = (255, 215, 0)   # gold
+FORD_LEAD_BOX_RGB_NEAR = (255, 60, 0)   # orange-red
+LEAD_BOX_KEY = "LeadBoxDisplay"         # /data/ford_params, 0 turns the box off
+
+_LEAD_BOX_CFG = {"t": -1e9, "on": True}
+
+
+def _read_ford_param(key: str, default: str) -> str:
+  for d in PARAM_DIRS:
+    try:
+      with open(os.path.join(d, key)) as f:
+        return f.read().strip()
+    except OSError:
+      continue
+  return default
+
+
+def _lead_box_enabled() -> bool:
+  """Cached for a second: the toggle is a file, and this runs at render rate."""
+  now = time.monotonic()
+  if now - _LEAD_BOX_CFG["t"] > 1.0:
+    _LEAD_BOX_CFG["t"] = now
+    try:
+      _LEAD_BOX_CFG["on"] = int(float(_read_ford_param(LEAD_BOX_KEY, "1"))) != 0
+    except (TypeError, ValueError):
+      _LEAD_BOX_CFG["on"] = True
+  return bool(_LEAD_BOX_CFG["on"])
 
 
 @dataclass
@@ -56,6 +102,12 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     self._lane_lines = [ModelPoints() for _ in range(4)]
     self._road_edges = [ModelPoints() for _ in range(2)]
     self._acceleration_x = np.empty((0,), dtype=np.float32)
+
+    # [FORD_LEAD_BOX_20261211]
+    self._lead_box_valid = False
+    self._lead_box_alpha = 0.0
+    self._lead_box_x = self._lead_box_y = self._lead_box_w = self._lead_box_h = 0.0
+    self._lead_box_intensity = 0.0
 
     # Transform matrix (3x3 for car space to screen space)
     self._car_space_transform = np.zeros((3, 3), dtype=np.float32)
@@ -101,6 +153,7 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     radar_state = sm['radarState'] if sm.valid['radarState'] else None
     lead_one = radar_state.leadOne if radar_state else None
     render_lead_indicator = ui_state.has_longitudinal_control and radar_state is not None
+    v_ego = float(sm['carState'].vEgo) if sm.valid['carState'] else 0.0
 
     # Update model data when needed
     model_updated = sm.updated['modelV2']
@@ -113,6 +166,9 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
         return
 
       self._update_model(lead_one, path_x_array)
+      # [FORD_LEAD_BOX_20261211] Runs off radarState too, and falls back to the model lead, so it
+      # does not depend on longitudinal control or on the stock radar being alive.
+      self._update_lead_box(lead_one, model, v_ego, path_x_array)
       if render_lead_indicator:
         self._update_leads(radar_state, path_x_array)
       self._transform_dirty = False
@@ -121,6 +177,7 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     self._draw_lane_lines()
     self._draw_path()
     self.blendful.draw(self._rect)
+    self._draw_lead_box()
 
     if render_lead_indicator and radar_state:
       # FORD_MULTI_LEAD_20261203: when enabled this replaces the chevron display
@@ -157,6 +214,118 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
         point = self._map_to_screen(d_rel, -y_rel + self._camera_offset, z + self._path_offset_z)
         if point:
           self._lead_vehicles[i] = self._update_lead_vehicle(d_rel, v_rel, point, self._rect)
+
+  def _fade_lead_box(self, step: float) -> None:
+    self._lead_box_intensity = 0.0
+    self._lead_box_alpha = max(0.0, self._lead_box_alpha - step)
+    if self._lead_box_alpha <= 0.0:
+      self._lead_box_valid = False
+
+  def _update_lead_box(self, radar_lead_one, model, v_ego: float, path_x_array) -> None:
+    """[FORD_LEAD_BOX_20261211] Track the rounded box drawn around the lead vehicle."""
+    if not _lead_box_enabled():
+      self._lead_box_valid = False
+      self._lead_box_alpha = 0.0
+      return
+
+    have_lead = False
+    d_rel = y_rel = v_rel = 0.0
+
+    if radar_lead_one is not None and (getattr(radar_lead_one, "status", False) or getattr(radar_lead_one, "present", False)):
+      d_rel = float(radar_lead_one.dRel)
+      y_rel = float(radar_lead_one.yRel)
+      v_rel = float(getattr(radar_lead_one, "vRel", 0.0))
+      have_lead = True
+    else:
+      try:
+        ml = model.leadsV3[0]
+        # capnp gives a scalar float here, but a 1-element array shows up in some builds and
+        # numpy 2 raises on float(array) instead of warning -- take whichever shape arrives.
+        p = ml.prob
+        prob = float(p[0]) if hasattr(p, "__getitem__") else float(p)
+        x0, y0, v0 = float(ml.x[0]), float(ml.y[0]), float(ml.v[0])
+      except Exception:
+        prob, x0, y0, v0 = 0.0, float("nan"), float("nan"), float("nan")
+      if prob >= FORD_LEAD_BOX_MODEL_PROB and np.isfinite(x0) and np.isfinite(y0) and x0 > 0.0:
+        # modelV2 y is left-positive, radar yRel is the opposite: flip so the mapping below stays.
+        d_rel, y_rel, v_rel = x0, -y0, v0 - float(v_ego)
+        have_lead = True
+
+    if not have_lead or not (d_rel > 0.0 and np.isfinite(d_rel) and np.isfinite(y_rel)):
+      self._fade_lead_box(0.20)
+      return
+
+    # Near or closing fast -> intensity 1; far and not closing -> 0 (box hidden).
+    dist_i = float(np.clip(np.interp(d_rel, [FORD_LEAD_BOX_FULL_M, FORD_LEAD_BOX_START_M], [1.0, 0.0]), 0.0, 1.0))
+    ttc_i = 0.0
+    if v_rel < -0.1:
+      ttc = d_rel / max(0.1, -v_rel)
+      ttc_i = float(np.clip(np.interp(ttc, [FORD_LEAD_BOX_TTC_FULL_S, FORD_LEAD_BOX_TTC_START_S], [1.0, 0.0]), 0.0, 1.0))
+    intensity = max(dist_i, ttc_i)
+
+    if intensity <= 0.01:
+      self._fade_lead_box(0.10)
+      return
+
+    idx = self._get_path_length_idx(path_x_array, d_rel)
+    z_on_path = float(self._path_offset_z)
+    if 0 <= idx < len(self._path.raw_points):
+      z_on_path += float(self._path.raw_points[idx, 2])
+
+    half_w = float(np.interp(d_rel, [FORD_LEAD_BOX_FULL_M, FORD_LEAD_BOX_START_M],
+                             [FORD_LEAD_BOX_HALF_WIDTH_NEAR, FORD_LEAD_BOX_HALF_WIDTH_FAR]))
+    y_center = -y_rel + self._camera_offset
+    left_pt = self._map_to_screen(d_rel, y_center - half_w, z_on_path)
+    right_pt = self._map_to_screen(d_rel, y_center + half_w, z_on_path)
+    if left_pt is None or right_pt is None:
+      self._fade_lead_box(0.15)
+      return
+
+    width_px = abs(float(right_pt[0]) - float(left_pt[0]))
+    if not np.isfinite(width_px) or width_px < 8.0:
+      self._fade_lead_box(0.15)
+      return
+
+    ratio = float(np.interp(d_rel, [FORD_LEAD_BOX_FULL_M, FORD_LEAD_BOX_START_M],
+                            [FORD_LEAD_BOX_HEIGHT_RATIO_NEAR, FORD_LEAD_BOX_HEIGHT_RATIO_FAR]))
+    height_px = width_px * ratio
+    margin = max(6.0, width_px * 0.03)
+    x = (float(left_pt[0]) + float(right_pt[0])) / 2.0 - width_px / 2.0 - margin
+    y = (float(left_pt[1]) + float(right_pt[1])) / 2.0 - height_px
+    w = width_px + 2.0 * margin
+    h = height_px
+
+    x = float(np.clip(x, self._rect.x, self._rect.x + self._rect.width - w))
+    y = float(np.clip(y, self._rect.y, self._rect.y + self._rect.height - h))
+
+    a = float(np.interp(intensity, [0.0, 1.0], [FORD_LEAD_BOX_SMOOTH_FAR, FORD_LEAD_BOX_SMOOTH_NEAR]))
+    if self._lead_box_valid:
+      self._lead_box_x = self._lead_box_x * a + x * (1.0 - a)
+      self._lead_box_y = self._lead_box_y * a + y * (1.0 - a)
+      self._lead_box_w = self._lead_box_w * a + w * (1.0 - a)
+      self._lead_box_h = self._lead_box_h * a + h * (1.0 - a)
+    else:
+      self._lead_box_valid = True
+      self._lead_box_x, self._lead_box_y, self._lead_box_w, self._lead_box_h = x, y, w, h
+
+    self._lead_box_intensity = intensity
+    self._lead_box_alpha = min(1.0, self._lead_box_alpha + 0.25)
+
+  def _draw_lead_box(self) -> None:
+    if not self._lead_box_valid or self._lead_box_alpha <= 0.01:
+      return
+
+    t = float(np.clip(self._lead_box_intensity, 0.0, 1.0))
+    far, near = FORD_LEAD_BOX_RGB_FAR, FORD_LEAD_BOX_RGB_NEAR
+    color = rl.Color(
+      int(far[0] + t * (near[0] - far[0])),
+      int(far[1] + t * (near[1] - far[1])),
+      int(far[2] + t * (near[2] - far[2])),
+      int(np.clip(self._lead_box_alpha * (110.0 + 145.0 * t), 0, 255)),
+    )
+    rl.draw_rectangle_rounded_lines_ex(
+      rl.Rectangle(self._lead_box_x, self._lead_box_y, self._lead_box_w, self._lead_box_h), 0.10, 8, 3, color
+    )
 
   def _update_model(self, lead, path_x_array):
     """Update model visualization data based on model message"""
