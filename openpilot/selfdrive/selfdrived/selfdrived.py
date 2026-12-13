@@ -442,12 +442,14 @@ class SelfdriveD:
     # All events here should at least have NO_ENTRY and SOFT_DISABLE.
     num_events = len(self.events)
 
-    # [FORD_BIGMODEL_ALERT_20261213] This used to be gated on `big_model_active`, which is cleared
-    # the moment the driver disengages and can never be set again while ChestnutActive is False --
-    # so after a fallback the notice vanished on the first disengage and never came back, even when
-    # the car was re-engaged on the small model (2026-12-13 11:11:38 gone, 11:14:58 re-engaged,
-    # nothing shown).  The fallback state itself is the condition; being engaged is not.
-    if big_failed:
+    # [FORD_BIGMODEL_ALERT_20261213] The notice used to be gated on `big_model_active`, which is
+    # cleared the moment the driver disengages and can never be set again while ChestnutActive is
+    # False -- so after a fallback the notice vanished on the first disengage and never came back,
+    # even when the car was re-engaged on the small model (2026-12-13 11:11:38 gone, 11:14:58
+    # re-engaged, nothing shown).  A fallback is a fact about the drive, not about the engagement,
+    # so that half is unconditional; the transient halves (modelV2 dead, dock gone) stay gated on
+    # the big model having actually been in use, which is what big_model_active means.
+    if big_active is False or (big_failed and self.big_model_active):
       self.events.add(EventName.bigModelFailed)
 
     not_running = {p.name for p in self.sm['managerState'].processes if not p.running and p.shouldBeRunning}
