@@ -68,9 +68,10 @@ BIG_MODEL_TIMEOUT = 60
 # takes over at once, and the card is revived later, at a standstill, where a slow register write
 # cannot touch the driving loop.
 EGPU_RESETS_PER_DRIVE = 3
+EGPU_HARD_FAIL_ATTEMPTS = 1   # [EGPU_ONESHOT_20261213] a dead link never came back in-drive: 0 for 7
 EGPU_RETRY_GAP = 120.0        # seconds between revival attempts, so a hard failure cannot loop
-EGPU_STANDSTILL_V = 0.1       # m/s, below this the reset may block as long as it likes
-EGPU_REENUM_TIMEOUT = 15.0    # s, budget handed to the root helper; it runs in the background
+EGPU_STANDSTILL_V = 0.1       # m/s, a revival is only started with the car stopped
+EGPU_REENUM_TIMEOUT = 15.0    # s, budget handed to the root helper
 EGPU_SLOW_FRAME = 0.25        # s, an inference this slow over USB is the warning before a timeout
 
 # /data/openpilot -- the root of the checkout, so the root helper script can be found from here
@@ -201,24 +202,91 @@ def _forget_amd_device() -> bool:
     return False
 
 
-def recover_egpu(device: str = "AMD", reenum_timeout: float = 15.0) -> str:
-  """Cheap reset first, then start the USB re-enumeration in the background.
+class _EgpuRecovery:
+  """Bring the chestnut back without ever blocking the model loop.
 
-  'reset'   -> registers cleared, the existing handle is still good, reuse big_model
-  'started' -> the helper is running; poll_usb_reenumerate() will report the outcome
-  'fail'    -> the reset failed and the helper could not even be started
+  [EGPU_BG_20261213] reset -> re-enumerate -> rebuild, all on a worker thread.  `busy` / `done` /
+  `result` are the only things the 20 Hz loop ever touches, so a revival that takes a minute costs
+  the drive nothing but the small model it was already running on.
   """
-  if reset_egpu(device):
-    return 'reset'
-  cloudlog.warning("egpu: register reset failed, falling back to USB re-enumeration")
-  if usb_reenumerate_async(timeout=reenum_timeout):
-    return 'started'
-  return 'fail'
+
+  def __init__(self, cam_w: int, cam_h: int, timeout: float = EGPU_REENUM_TIMEOUT):
+    self.cam_w = cam_w
+    self.cam_h = cam_h
+    self.timeout = timeout
+    self.thread: threading.Thread | None = None
+    self.done = False
+    self.result = ''          # 'reset' / 'reenum' / 'fail'
+    self.model = None
+    self.link_dead = False    # a failure no further attempt this drive can fix
+    self.stage = 'idle'
+
+  @property
+  def busy(self) -> bool:
+    return self.thread is not None and self.thread.is_alive()
+
+  def start(self) -> None:
+    self.thread = threading.Thread(target=self._run, daemon=True, name='egpu-recovery')
+    self.thread.start()
+
+  def _run(self) -> None:
+    st = time.monotonic()
+    try:
+      # Never run two re-enumeration helpers at once: the start-up path may have left one behind.
+      if _REENUM_PROC is not None and _REENUM_PROC.poll() is None:
+        for _ in range(int(self.timeout * 4)):
+          if poll_usb_reenumerate() is not None:
+            break
+          time.sleep(0.25)
+
+      self.stage = 'reset'
+      if reset_egpu():
+        self.result = 'reset'
+        cloudlog.warning(f"egpu: register reset took {time.monotonic() - st:.1f}s, card is back")
+        return
+      cloudlog.warning(f"egpu: register reset failed after {time.monotonic() - st:.1f}s, re-enumerating")
+
+      self.stage = 'reenum'
+      if not usb_reenumerate(timeout=self.timeout, force=True):
+        self.result = 'fail'
+        self.link_dead = True
+        return
+
+      self.stage = 'rebuild'
+      # The card is back on the bus but every handle from the old enumeration is dead, so the model
+      # has to be rebuilt rather than reused.  No second re-enumerate from inside the load: this
+      # thread just did one.
+      _forget_amd_device()
+      m = load_big_model(self.cam_w, self.cam_h, allow_reenum=False)
+      if m is not None and m.chestnut:
+        self.model = m
+        self.result = 'reenum'
+        cloudlog.warning(f"egpu: big model rebuilt in {time.monotonic() - st:.1f}s")
+      else:
+        self.result = 'fail'
+        self.link_dead = True
+    except BaseException:
+      cloudlog.exception("egpu: recovery worker failed")
+      self.result = 'fail'
+      self.link_dead = True
+    finally:
+      self.stage = 'done'
+      self.done = True
 
 
-def log_egpu_death(sampler, frames: int, elapsed: float) -> None:
+def log_egpu_death(sampler, frames: int, elapsed: float, err: BaseException | None = None) -> None:
   """The one line that separates a thermal death from a link death: temperature, fan and clocks at
-  the moment the card stopped answering. Only reached on the failure path."""
+  the moment the card stopped answering. Only reached on the failure path.
+
+  [EGPU_NOSMU_20261213] Reading the metrics table is an SMU round trip over the very link that just
+  died, so on a link death it waits out its own timeouts -- 11.7 s of modelV2 on 2026-12-13, right
+  before the small model's first frame.  When the error already says the link is gone the numbers
+  cannot be fetched anyway, so say that and move on.
+  """
+  if err is not None and _egpu_link_dead(err):
+    cloudlog.error(f"egpu: big model died after {frames} frames / {elapsed:.0f} s, "
+                   f"SMU skipped (link dead: {err!r})")
+    return
   detail = None
   if sampler is not None:
     try:
@@ -519,7 +587,7 @@ def _egpu_diag(event: str, **fields) -> None:
     pass
 
 
-def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT):
+def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, allow_reenum: bool = True):
   """Load the chestnut model, or return None. Never raises, never requests an onroad cycle."""
   slot: dict = {"model": None, "err": None, "done": threading.Event()}
 
@@ -556,7 +624,7 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT):
           # --force: a brown-out makes the dock read as "no cable" on extcon, and the helper
           # skips by default when it sees neither a device nor a cable -- which is exactly the
           # state we are trying to recover from here.
-          if usb_reenumerate(timeout=12.0, force=True):
+          if allow_reenum and usb_reenumerate(timeout=12.0, force=True):
             continue
           raise
     except BaseException as e:  # ExceptionGroup included; the small model must still start
@@ -700,9 +768,8 @@ def main(demo=False):
   egpu_resets_left = EGPU_RESETS_PER_DRIVE
   big_retry_pending = False
   big_retry_at = 0.0
-  # the helper came back clean but the rebuild is still owed: rebuilding blocks the loop, so it
-  # waits for the next standstill instead of stalling modelV2 while the car is moving
-  reenum_ok_pending = False
+  # [EGPU_BG_20261213] the revival in flight, if any. While it runs it owns the AMD device.
+  recovery: _EgpuRecovery | None = None
   slow_frames = 0
   slow_log_at = 0.0
 
@@ -846,52 +913,35 @@ def main(demo=False):
     if 'speed_limit' in model.numpy_inputs:
       inputs['speed_limit'] = np.zeros(1, dtype=np.float32)
 
-    # [EGPU_RECOVER_20261208] Revive the card only with the car stopped: the reset is a burst of
-    # register writes over the same USB link, and on a dead link each one waits out its own timeout.
-    # Doing that here cannot delay a frame that matters, and if it works the big model comes back
-    # on the very next frame instead of staying gone for the rest of the drive.
-    #
-    # [EGPU_REENUM_ASYNC_20261211] The re-enumeration half runs in the background.  It needs up to
-    # ~13 s of USB timeouts, and stalling modelV2 for that long is worse than the small model it is
-    # trying to replace, so this block only ever starts it; the result is picked up a frame at a
-    # time below.
+    # [EGPU_BG_20261213] The whole revival -- register reset, re-enumeration, rebuild -- runs on a
+    # worker thread now.  Every step is a pile of transfers over the link that just died, so each one
+    # waits out its own timeout: 39-43 s for the reset and 36 s for the rebuild.  Run inline (which
+    # is what this block used to do, "at a standstill") that is a modelV2 outage, and selfdrived
+    # reads a modelV2 outage as modeld lagging: on 2026-12-13 three doomed attempts cost ~3 min in
+    # which the car would not engage.  Off the loop the small model keeps publishing and the swap
+    # happens between two frames.
     recovered = None
     how = ''
-    if big_retry_pending and v_ego < EGPU_STANDSTILL_V and time.monotonic() >= big_retry_at:
-      big_retry_pending = False
-      egpu_resets_left -= 1
-      how = recover_egpu(reenum_timeout=EGPU_REENUM_TIMEOUT)
+    if recovery is not None and not recovery.busy:
+      how = recovery.result
       if how == 'reset':
         recovered = big_model
-      elif how == 'fail':
+      elif how == 'reenum':
+        recovered = recovery.model
+      if recovered is None:
+        if recovery.link_dead:
+          # [EGPU_ONESHOT_20261213] A link that is already gone never came back in-drive (0 for 7),
+          # and every attempt costs a standstill. One try, then let the drive go.
+          egpu_resets_left = 0
         big_retry_at = time.monotonic() + EGPU_RETRY_GAP
         big_retry_pending = egpu_resets_left > 0
-
-    # The background helper exits on its own schedule; pick the result up here.  Only the *verdict*
-    # is consumed at frame rate -- the rebuild it may earn is deferred to the next standstill,
-    # because `load_big_model` blocks the loop for seconds and stalling modelV2 mid-drive to gain a
-    # better model is a bad trade.
-    reenum_rc = poll_usb_reenumerate()
-    if reenum_rc == 'ok':
-      reenum_ok_pending = True
-    elif reenum_rc == 'fail':
-      big_retry_at = time.monotonic() + EGPU_RETRY_GAP
-      big_retry_pending = egpu_resets_left > 0
-
-    if reenum_ok_pending and v_ego < EGPU_STANDSTILL_V:
-      reenum_ok_pending = False
-      # [EGPU_REENUM_20261211] The card is back on the bus but every handle from the old
-      # enumeration is dead, so the model has to be rebuilt rather than reused.
-      cloudlog.warning("egpu: rebuilding the big model after USB re-enumeration")
-      _forget_amd_device()
-      rebuilt = load_big_model(cam_w, cam_h)
-      if rebuilt is not None and rebuilt.chestnut:
-        recovered = rebuilt
-        how = 'reenum'
-        egpu_sampler = Sampler("AMD")
-      else:
-        big_retry_at = time.monotonic() + EGPU_RETRY_GAP
-        big_retry_pending = egpu_resets_left > 0
+      recovery = None
+    if recovery is None and big_retry_pending and v_ego < EGPU_STANDSTILL_V and time.monotonic() >= big_retry_at:
+      big_retry_pending = False
+      egpu_resets_left -= 1
+      recovery = _EgpuRecovery(cam_w, cam_h, timeout=EGPU_REENUM_TIMEOUT)
+      recovery.start()
+      cloudlog.warning(f"egpu: revival started in the background ({egpu_resets_left} resets left)")
 
     if recovered is not None:
       model = recovered
@@ -901,6 +951,8 @@ def main(demo=False):
       run_count = 0
       if chestnut_state is not None:
         chestnut_state.big = True
+      if how == 'reenum':
+        egpu_sampler = Sampler("AMD")   # the old handle died with the old enumeration
       params.put_bool("ChestnutActive", True)
       cloudlog.warning(f"egpu: big model is back after {how} ({egpu_resets_left} resets left)")
 
@@ -909,11 +961,11 @@ def main(demo=False):
       send_chestnut = (chestnut_state is not None and
                        run_count % round(model.constants.MODEL_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None)
-    except Exception:
+    except Exception as e:
       if not model.chestnut:
         raise
       cloudlog.exception("big model failed, fall back to small")
-      log_egpu_death(egpu_sampler, big_frames, time.monotonic() - big_start)
+      log_egpu_death(egpu_sampler, big_frames, time.monotonic() - big_start, e)
       params.put_bool("ChestnutActive", False)
       assert small_model is not None
       model = small_model
@@ -921,7 +973,11 @@ def main(demo=False):
         chestnut_state.big = False
       run_count = 0
       model_output = None
-      # the card is revived later, at a standstill, and switched back to if the reset takes
+      # [EGPU_ONESHOT_20261213] A sticky link timeout is not something a reset can fix -- the reset
+      # is itself a pile of register writes over that link.  Keep one attempt per drive for it and
+      # leave the full budget for a soft failure, which a brown-out or a crank can actually cause.
+      if _egpu_sticky_timeout(e):
+        egpu_resets_left = min(egpu_resets_left, EGPU_HARD_FAIL_ATTEMPTS)
       big_retry_at = time.monotonic() + EGPU_RETRY_GAP
       big_retry_pending = egpu_resets_left > 0
     mt2 = time.perf_counter()
@@ -940,7 +996,8 @@ def main(demo=False):
 
     # [EGPU_TELEMETRY_20261208] Sampled on this thread, right after the run returned: a second
     # thread poking the SMU would race tinygrad's own USB transfers. Self rate-limited to 5 s.
-    if egpu_sampler is not None and model.chestnut:
+    # [EGPU_BG_20261213] And never while the recovery worker owns the device.
+    if egpu_sampler is not None and model.chestnut and recovery is None:
       try:
         egpu_sampler.sample()
       except Exception:
