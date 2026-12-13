@@ -7,10 +7,18 @@
 # 2026-12-11 00:57/01:02/01:04 failed.  The only move left at that point is to make the host
 # controller re-discover the device, which needs root.
 #
+# [EGPU_PROBE_20261213] A node in sysfs is not proof of a working card.  On 2026-12-13 the chestnut
+# stayed enumerated for two whole drives (chestnutPresent true on all 58 segments) while every
+# control and bulk transfer timed out.  The old success test -- "is there a node with the chestnut
+# vendor id" -- was already true before recovery started, so all seven calls that day reported
+# "back after device re-authorise" after stage 1 and never escalated; the hub bounce and the
+# controller rebind (the only step that drops VBUS) never ran, and the card stayed dead until the
+# dock was physically unplugged.  Success is now a control read that actually returns a byte.
+#
 # Scope is hard-limited to the second dwc3 (a600000.ssusb -> xhci-hcd.1.auto -> usb3/usb4).  The
 # first one (a800000) carries the LTE modem; touching it would kill the uplink.
 #
-# Exit codes: 0 = chestnut back on the bus, 1 = still gone, 2 = skipped (nothing to do).
+# Exit codes: 0 = chestnut answers a control transfer, 1 = still dead, 2 = skipped (nothing to do).
 set -u
 
 SELF="$(readlink -f "$0")"
@@ -39,6 +47,7 @@ log() { echo "$(date -u +%FT%TZ) $*" >>"$LOG"; }
 CTRL=xhci-hcd.1.auto
 MODE=/sys/bus/platform/devices/a600000.ssusb/mode
 HUBS="/sys/bus/usb/devices/usb4 /sys/bus/usb/devices/usb3"
+PROBE_PY=/usr/local/venv/bin/python3
 
 DEADLINE=$(( $(date +%s) + TIMEOUT ))
 remain() {
@@ -78,6 +87,41 @@ wait_for_node() {
   return 1
 }
 
+# --- liveness probe: 0 = answers, 1 = enumerated but dead, 2 = cannot probe ---------------
+# A 1 s control read of the LTSSM register.  `chestnut_present()` and find_node() only prove the
+# kernel kept the descriptors; this proves the link can carry traffic.
+probe_alive() {
+  [ -x "$PROBE_PY" ] || return 2
+  "$PROBE_PY" - <<'PY' >/dev/null 2>&1
+import sys
+sys.path.insert(0, "/data/openpilot")
+try:
+    from openpilot.common.hardware.usb import chestnut_probe
+except Exception:
+    sys.exit(2)
+sys.exit(0 if chestnut_probe() == 'alive' else 1)
+PY
+}
+
+wait_alive() {
+  local budget=$1 end rc=1
+  end=$(( $(date +%s) + budget ))
+  while :; do
+    probe_alive; rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    if [ "$rc" -eq 2 ]; then
+      # Probe unavailable (no venv, import broken): fall back to the descriptor test so a broken
+      # helper can never make recovery impossible -- but say so, because that test is exactly the
+      # one that lied on 2026-12-13.
+      log "probe unavailable, falling back to node presence"
+      wait_for_node "$budget" && return 0
+      return 1
+    fi
+    [ "$(date +%s)" -ge "$end" ] && return 1
+    sleep 0.5
+  done
+}
+
 fix_perms() {
   local d b n
   d=$(find_node) || return 0
@@ -90,6 +134,12 @@ fix_perms() {
 # --- 0. host mode: with mode=none bus 3/4 never register and nothing can enumerate
 if [ -w "$MODE" ] && [ "$(cat "$MODE" 2>/dev/null)" != host ]; then
   echo host >"$MODE" 2>/dev/null && log "mode -> host"
+fi
+
+# Already answering: nothing to do, and bouncing a working card would only add risk.
+if probe_alive; then
+  log "skip: link already answers a control transfer"
+  exit 0
 fi
 
 have_node=0
@@ -115,7 +165,8 @@ if [ "$have_node" = 1 ]; then
     echo 0 >"$d/authorized" 2>/dev/null && sleep 0.3 && echo 1 >"$d/authorized" 2>/dev/null \
       && log "authorized 0->1 on $d"
   fi
-  if wait_for_node 3; then fix_perms; log "back after device re-authorise"; exit 0; fi
+  if wait_alive 5; then fix_perms; log "alive after device re-authorise"; exit 0; fi
+  log "still dead after device re-authorise"
 fi
 
 # --- 2. medium: bounce the root hubs of the chestnut controller -------------
@@ -131,11 +182,15 @@ if [ "$have_node" = 1 ] || [ "$have_cable" = 1 ]; then
     echo 1 >"$hub/authorized" 2>/dev/null
     log "authorized 0->1 on $hub"
     sleep 0.7
-    if wait_for_node 3; then fix_perms; log "back after hub re-authorise"; exit 0; fi
+    if wait_alive 4; then fix_perms; log "alive after hub re-authorise ($hub)"; exit 0; fi
+    log "still dead after hub re-authorise ($hub)"
   done
 fi
 
 # --- 3. hard: rebind the controller (chestnut controller only) --------------
+# This is the only stage that takes the port's VBUS down, which is what a hung card needs: on
+# 2026-12-13 the device survived a full reboot still enumerated and still unresponsive, so a
+# descriptor-level poke could never have fixed it.
 if [ -w /sys/bus/platform/drivers/xhci-hcd/unbind ]; then
   if echo "$CTRL" >/sys/bus/platform/drivers/xhci-hcd/unbind 2>/dev/null; then
     log "unbound $CTRL"
@@ -152,9 +207,12 @@ if [ -w /sys/bus/platform/drivers/xhci-hcd/unbind ]; then
     if [ "$have_node" = 0 ] && [ "$have_cable" = 0 ] && [ "$budget" -gt 6 ]; then
       budget=6
     fi
-    if wait_for_node "$budget"; then fix_perms; log "back after controller rebind"; exit 0; fi
+    if wait_alive "$budget"; then fix_perms; log "alive after controller rebind"; exit 0; fi
+    log "still dead after controller rebind"
+  else
+    log "unbind of $CTRL failed"
   fi
 fi
 
-log "failed: chestnut did not come back within ${TIMEOUT}s"
+log "failed: chestnut did not answer within ${TIMEOUT}s"
 exit 1

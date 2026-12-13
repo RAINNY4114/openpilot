@@ -218,6 +218,70 @@ def chestnut_ltssm(vendor_id: int, product_id: int) -> int:
   except Exception:
     return -1
 
+# [EGPU_PROBE_20261213] `chestnut_present()` only proves the kernel still has the descriptors
+# cached. On 2026-12-13 the card stayed enumerated through two whole drives (chestnutPresent true
+# on all 58 segments) while every control and bulk transfer timed out, so each ignition wedged in
+# tinygrad for the full 60 s load timeout and then ran the small model anyway. One control read is
+# the cheapest thing that tells an enumerated card from an answering one.
+EGPU_LINK_DEAD_FILE = Path("/data/egpu_link_dead")
+
+
+def chestnut_probe(timeout_ms: int = 1000) -> str:
+  """'alive' / 'dead' / 'absent'.
+
+  alive  - a control transfer completed, so the link can actually carry the weights
+  dead   - a chestnut node is openable but the transfer failed: the hung state only a VBUS cycle
+           clears (a register reset goes over the same dead link, so it cannot help)
+  absent - nothing to probe (unplugged, or the /dev node has not been chmod'd yet). Callers must
+           fall back to the descriptor test instead of calling it dead.
+  """
+  nodes = [n for n in chestnut_nodes() if n["speed"] >= USB3_MIN_SPEED]
+  probeable = [n for n in nodes if node_openable(n["bus"], n["dev"])]
+  if not probeable:
+    return 'absent'
+  try:
+    import usb1
+  except Exception:
+    return 'absent'
+  failed = False
+  for node in probeable:
+    try:
+      with usb1.USBContext() as ctx:
+        handle = ctx.openByVendorIDAndProductID(node["vendor_id"], node["product_id"], skip_on_error=True)
+        if handle is None:
+          continue
+        try:
+          handle.controlRead(0xC0, 0xE4, LTSSM_ADDR, 0, 1, timeout=timeout_ms)
+          return 'alive'
+        finally:
+          try:
+            handle.close()
+          except Exception:
+            pass
+    except Exception:
+      failed = True
+  return 'dead' if failed else 'absent'
+
+
+def link_dead_marked() -> bool:
+  return EGPU_LINK_DEAD_FILE.exists()
+
+
+def mark_link_dead(reason: str = '') -> None:
+  """Remember that the card is hung, so the next ignition costs a probe instead of a 60 s load."""
+  try:
+    EGPU_LINK_DEAD_FILE.parent.mkdir(parents=True, exist_ok=True)
+    EGPU_LINK_DEAD_FILE.write_text(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {reason}\n")
+  except OSError:
+    pass
+
+
+def clear_link_dead() -> None:
+  try:
+    EGPU_LINK_DEAD_FILE.unlink()
+  except OSError:
+    pass
+
 def chestnut_pre_power(vendor_id: int, product_id: int, force: bool = False) -> bool:
   try:
     import usb1
