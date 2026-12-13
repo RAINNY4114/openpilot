@@ -179,6 +179,27 @@ def poll_usb_reenumerate():
   return 'ok' if rc == 0 else 'fail'
 
 
+def _forget_amd_device() -> bool:
+  """Drop tinygrad's cached AMD device so the next open binds the current node.
+
+  A failed load leaves the entry behind: tinygrad caches the opened device in `_opened_devices`
+  the moment the interface comes up, so a retry after a reset or a re-enumeration would reuse the
+  handle that just failed and never reach the card. Closing it also releases the libusb handle,
+  which is the only way the next `Device['AMD']` can claim the interface again.
+  """
+  try:
+    dev = Device._opened_devices.pop('AMD', None)
+    if dev is not None:
+      try:
+        dev.finalize()
+      except Exception:
+        pass
+    return True
+  except Exception:
+    cloudlog.exception("egpu: could not drop the cached AMD device")
+    return False
+
+
 def _egpu_link_state() -> str:
   """What the port says about itself, read from sysfs only -- no USB traffic on a dead link.
 
@@ -543,6 +564,11 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
             _egpu_diag("load_reset", err=repr(e), elapsed=round(time.monotonic() - st, 1))
             cloudlog.error(f"egpu: sticky link timeout after {time.monotonic() - st:.1f}s "
                            f"({e!r}); reset the card, loading again")
+            # [EGPU_FORGET_20261213] The half-built ModelState left `Device['AMD']` in the cache
+            # pointing at the handle it just failed on. A second ModelState would reuse that handle
+            # and fail before it ever touched the card, so the retry has to start from a clean
+            # cache -- this is what carrot-wip's refresh_usbgpu_device_cache() does between attempts.
+            _forget_amd_device()
             continue
           # [EGPU_REENUMLOAD_20261212] The register reset goes *over* the USB link, so once a
           # control transfer has timed out the reset cannot work either -- it just waits out its
@@ -557,6 +583,8 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
           # skips by default when it sees neither a device nor a cable -- which is exactly the
           # state we are trying to recover from here.
           if allow_reenum and usb_reenumerate(timeout=12.0, force=True):
+            # the handle died with the old enumeration; a rebuild must not inherit it
+            _forget_amd_device()
             continue
           raise
     except BaseException as e:  # ExceptionGroup included; the small model must still start
@@ -703,7 +731,29 @@ def main(demo=False):
   small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
   if model is None:
     model = small_model
-  params.put_bool("ChestnutLoading", False)
+
+  # [EGPU_STANDBY_WARM_20261213] Warm the small model while the big one is known good, so the
+  # fallback path never pays first-use work. Constructing a ModelState only builds the graph: the
+  # first run still allocates its queues and JITs its kernels, and on 2026-12-13 that landed on the
+  # fallback itself -- modelV2 stopped for 10.5 s right when the big model died, which selfdrived
+  # reads as modeld lagging and uses as a reason not to engage. Doing it here costs a second at
+  # start-up and moves it off the worst possible moment.
+  if small_model is not None and model.chestnut:
+    _warm_st = time.monotonic()
+    try:
+      small_model.warmup()
+      cloudlog.warning(f"standby small model warmed in {time.monotonic() - _warm_st:.1f}s")
+    except Exception:
+      cloudlog.exception("standby warmup failed; the first fallback frame will be slow")
+
+  # [EGPU_LOADING_FLAG_20261213] `ChestnutLoading` is what the UI turns into the spinner, and it
+  # used to be cleared the moment the weights were in memory. But the first eGPU run still has
+  # queues and kernels to initialise, and modelV2 does not exist until it finishes, so the screen
+  # said "ready" while the car was still waiting for its first model frame -- and a driver who
+  # engaged in that window got dropped. Hold the flag until a frame has actually been published.
+  chestnut_startup_pending = CHESTNUT and model.chestnut
+  if not chestnut_startup_pending:
+    params.put_bool("ChestnutLoading", False)
   assert model is not None
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
 
@@ -887,6 +937,10 @@ def main(demo=False):
         chestnut_state.big = False
       run_count = 0
       model_output = None
+      if chestnut_startup_pending:
+        # never leave the spinner up on a drive that is already on the small model
+        chestnut_startup_pending = False
+        params.put_bool("ChestnutLoading", False)
     mt2 = time.perf_counter()
     model_execution_time = mt2 - mt1
 
@@ -989,6 +1043,12 @@ def main(demo=False):
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)
       pm.send('modelDataV2SP', mdv2sp_send)
+      if chestnut_startup_pending:
+        # [EGPU_LOADING_FLAG_20261213] first frame is out: the card is actually producing, so the
+        # spinner can go away and a driver may engage on it
+        chestnut_startup_pending = False
+        params.put_bool("ChestnutLoading", False)
+        cloudlog.warning(f"egpu: first big-model frame published after {time.monotonic() - st:.1f}s")
     last_vipc_frame_id = meta_main.frame_id
 
 if __name__ == "__main__":
