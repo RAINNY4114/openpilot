@@ -179,6 +179,28 @@ def poll_usb_reenumerate():
   return 'ok' if rc == 0 else 'fail'
 
 
+def _egpu_link_state() -> str:
+  """What the port says about itself, read from sysfs only -- no USB traffic on a dead link.
+
+  [EGPU_LINKSTAT_20261213] This is the number that separates the two remaining causes of the
+  2026-12-13 deaths. `portli`'s low half counts link-level errors (CRC / framing) for the port: if
+  it has climbed by the time the card stops answering, the cable or the connector is marginal and
+  the fix is hardware. If it is still 0, the link is electrically clean and the bridge simply
+  stopped servicing transfers -- a firmware or supply problem, which no amount of retrying fixes.
+  Every reading so far (all seven boots in /data/egpu_diag.jsonl) has been 0.
+  """
+  try:
+    from openpilot.common.hardware.usb import chestnut_nodes
+    nodes = chestnut_nodes()
+  except Exception:
+    return 'link state unreadable'
+  if not nodes:
+    return 'not on the bus'
+  n = nodes[0]
+  return (f"link {n['speed']}Mbps err={n['linkErrorCount']} lane={n['usb3Lane']} "
+          f"bus={n['bus']} dev={n['dev']}")
+
+
 def log_egpu_death(metrics, frames: int, elapsed: float, err: BaseException | None = None) -> None:
   """The one line that separates a thermal death from a link death: temperature, fan and clocks at
   the moment the card stopped answering. Only reached on the failure path.
@@ -188,11 +210,13 @@ def log_egpu_death(metrics, frames: int, elapsed: float, err: BaseException | No
   polled the SMU every 5 s on its own schedule; that is extra traffic over the same link for data
   the 4 Hz message already carries, and sp0920xl does not have it.
   """
+  link = _egpu_link_state()
   if err is not None and _egpu_link_dead(err):
     cloudlog.error(f"egpu: big model died after {frames} frames / {elapsed:.0f} s, "
-                   f"SMU skipped (link dead: {err!r})")
+                   f"{link}, SMU skipped (link dead: {err!r})")
     return
-  cloudlog.error(f"egpu: big model died after {frames} frames / {elapsed:.0f} s, SMU {metrics}")
+  cloudlog.error(f"egpu: big model died after {frames} frames / {elapsed:.0f} s, "
+                 f"{link}, SMU {metrics}")
 
 
 def _pkl_exists(path):
