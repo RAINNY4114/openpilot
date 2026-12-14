@@ -266,8 +266,14 @@ class UIState(UIStateSP):
 
     detected = self.sm["deviceState"].chestnutPresent
     if not self.started:
+      # [EGPU_READY_PROOF_20261214] READY was decided from presence + compiled alone, so a dock
+      # whose load had already failed this ignition still drew the green icon while parked
+      # (2026-12-14 19:56: dock enumerated, PCIe never trained, badge green). modeld writes
+      # ChestnutActive=False when the load fails and only True after a frame is published, so
+      # honour that verdict here instead of assuming ready.
+      failed_now = self.chestnut_alert or self.chestnut_active is False
       self.chestnut_present = detected
-      self.chestnut_state = (ChestnutState.FAILED if self.chestnut_alert else
+      self.chestnut_state = (ChestnutState.FAILED if failed_now else
                              ChestnutState.READY if detected and self.chestnut_compiled else
                              ChestnutState.UNCOMPILED if detected else ChestnutState.DISCONNECTED)
       return
