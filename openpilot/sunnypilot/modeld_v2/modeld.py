@@ -23,6 +23,10 @@ from setproctitle import setproctitle
 import openpilot.cereal.messaging as messaging
 from openpilot.common.hardware import COMMA_HARDWARE
 from openpilot.selfdrive.modeld.helpers import chestnut_present, wait_for_chestnut
+# ARTIFACT is deliberately not imported: nothing acts on it yet. Quarantining the pkl needs
+# the rejected-artifact machinery from egpucp, and a misclassified transient would then cost
+# every future ignition -- so the class is only logged for now.
+from openpilot.selfdrive.modeld.egpu_failure import RESTART_REQUIRED, TRANSIENT, classify
 from openpilot.cereal import log
 from opendbc.car.structs import car
 from openpilot.cereal.services import SERVICE_LIST
@@ -548,6 +552,25 @@ def _egpu_diag(event: str, **fields) -> None:
     pass
 
 
+# [EGPU_TAXONOMY_20261214] A latched -7 / driver hang is not cleared by anything modeld can do,
+# so record it in the marker the startup probe already reads: a dead probe then skips the 12 s
+# re-enumerate that cannot fix it. Reusing /data/egpu_link_dead rather than a second file keeps
+# one answer to "is this dock worth trying", and it needs no param key (the key list is
+# compiled into params_pyx, so a new name cannot be added without a C++ rebuild).
+def _write_power_cycle_marker(err) -> None:
+  try:
+    mark_link_dead(f"latched {type(err).__name__}: {err}"[:180])
+  except Exception:
+    pass
+
+
+def _clear_power_cycle_marker() -> None:
+  try:
+    clear_link_dead()
+  except Exception:
+    pass
+
+
 def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, allow_reenum: bool = True):
   """Load the chestnut model, or return None. Never raises, never requests an onroad cycle."""
   slot: dict = {"model": None, "err": None, "done": threading.Event()}
@@ -628,21 +651,32 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
   st = time.monotonic()
   _egpu_diag("load_start", timeout=timeout)
   model, err = _attempt(st + timeout)
-  if model is None and err is not None and not _egpu_link_dead(err):
-    # A crank can brown the dock out without killing the link, and that one is worth retrying.
+  # [EGPU_TAXONOMY_20261214] Retry only what a retry can fix. This used to retry everything that
+  # was not a marked link death, so a latched -7 spent a second full attempt and then failed the
+  # same way (2026-12-14 14:21:36 and 14:27:02). -7 and a driver hang need a new boot; an
+  # artifact-side failure must not be retried at all, or a bad file costs every ignition.
+  cls = classify(err) if err is not None else None
+  # A marker means the card is already known dead, so a retry is guaranteed to fail the same
+  # way and only costs the second attempt. The startup probe clears it when the card answers.
+  if model is None and cls == TRANSIENT and not link_dead_marked():
     cloudlog.error(f"egpu: big model load failed ({err!r}) after {time.monotonic() - st:.1f}s, "
-                   f"retrying once in-process")
-    _egpu_diag("load_fail", err=repr(err), elapsed=round(time.monotonic() - st, 1),
+                   f"transient; retrying once in-process")
+    _egpu_diag("load_fail", err=repr(err), cls=cls, elapsed=round(time.monotonic() - st, 1),
                link_dead=False, retry=True)
     time.sleep(_EGPU_RETRY_GAP_S)
     model, err = _attempt(time.monotonic() + timeout)
+    cls = classify(err) if err is not None else None
   if model is None:
     dead = _egpu_link_dead(err)
     reason = 'link dead' if dead else ('loader busy' if err is None else 'load failed')
     cloudlog.error(f"egpu: no big model this drive after {time.monotonic() - st:.1f}s "
-                   f"({reason}): {err!r}; small model takes over, no onroad cycle")
-    _egpu_diag("load_fail", err=repr(err), elapsed=round(time.monotonic() - st, 1),
+                   f"({reason}, {cls}): {err!r}; small model takes over, no onroad cycle")
+    _egpu_diag("load_fail", err=repr(err), cls=cls, elapsed=round(time.monotonic() - st, 1),
                link_dead=dead, retry=False)
+    if cls == RESTART_REQUIRED:
+      _write_power_cycle_marker(err)
+      cloudlog.error("egpu: latched link timeout -- only a power cycle clears it, "
+                     "not another load attempt")
     if err is None:
       # [EGPU_REENUMLOAD_20261212] The loader never reported back, so tinygrad is wedged on the
       # link and this drive is lost either way. Kick off a re-enumeration in the background so the
@@ -652,6 +686,7 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
       usb_reenumerate_async(timeout=10.0)
   else:
     _egpu_diag("load_ok", elapsed=round(time.monotonic() - st, 1))
+    _clear_power_cycle_marker()
   return model
 
 
@@ -986,6 +1021,13 @@ def main(demo=False):
       cloudlog.exception("big model failed, fall back to small")
       log_egpu_death(chestnut_state.metrics if chestnut_state is not None else None,
                      big_frames, time.monotonic() - big_start, e)
+      # [EGPU_TAXONOMY_20261214] Name the failure class, and leave a marker when the only
+      # cure is a power cycle so the next boot stops guessing.
+      _fail_cls = classify(e)
+      _egpu_diag("runtime_fail", cls=_fail_cls, frames=big_frames,
+                 elapsed=round(time.monotonic() - big_start, 1), err=repr(e))
+      if _fail_cls == RESTART_REQUIRED:
+        _write_power_cycle_marker(e)
       params.put_bool("ChestnutActive", False)
       assert small_model is not None
       model = small_model
