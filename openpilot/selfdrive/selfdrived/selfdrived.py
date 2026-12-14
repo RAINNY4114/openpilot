@@ -165,6 +165,7 @@ class SelfdriveD:
 
     self.initialized = False
     self.enabled = False
+    self.enabled_prev = False
     self.active = False
     self.mismatch_counter = 0
     self.cruise_mismatch_counter = 0
@@ -234,6 +235,13 @@ class SelfdriveD:
     self.big_model_loading = loading
     if self.big_model_loading:
       self.events.add(EventName.bigModelLoading)
+
+    # [FORD_BIGMODEL_ALERT_20261214] bigModelFailed is a 5 s permanent alert; re-adding it on
+    # every frame kept it alive for the whole drive, so the UI showed "Big Model Unavailable"
+    # without a break (600 samples in every 60 s segment on 2026-12-14). Track the engagement
+    # edge so the notice shows when the fallback happens and once per re-engagement instead.
+    engage_edge = self.enabled and not self.enabled_prev
+    self.enabled_prev = self.enabled
 
     big_active = self.chestnut_active
     chestnut_present = self.sm['deviceState'].chestnutPresent
@@ -449,7 +457,9 @@ class SelfdriveD:
     # re-engaged, nothing shown).  A fallback is a fact about the drive, not about the engagement,
     # so that half is unconditional; the transient halves (modelV2 dead, dock gone) stay gated on
     # the big model having actually been in use, which is what big_model_active means.
-    if big_active is False or (big_failed and self.big_model_active):
+    # [FORD_BIGMODEL_ALERT_20261214] ...but only on the transition or a fresh engagement, never
+    # per frame, or the 5 s notice never expires.
+    if (big_active is False and engage_edge) or (big_failed and self.big_model_active):
       self.events.add(EventName.bigModelFailed)
 
     not_running = {p.name for p in self.sm['managerState'].processes if not p.running and p.shouldBeRunning}
