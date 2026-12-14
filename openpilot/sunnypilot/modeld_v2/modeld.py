@@ -9,8 +9,10 @@ See the LICENSE.md file in the root directory for more details.
 from collections.abc import Callable
 from functools import partial
 import gc
+import json
 import os
 import subprocess
+import sys
 os.environ['GMMU'] = '0'
 from tinygrad.device import Device
 import numpy as np
@@ -30,13 +32,16 @@ from msgq.visionipc import VisionIpcClient, VisionBuf
 from opendbc.car.car_helpers import get_demo_car_params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
-from openpilot.common.hardware.usb import (cable_connected, chestnut_probe, clear_link_dead,
-                                           link_dead_marked, mark_link_dead)
+from openpilot.common.hardware.usb import (USB3_MIN_SPEED, cable_connected, chestnut_nodes,
+                                           chestnut_probe, clear_link_dead, link_dead_marked,
+                                           mark_link_dead)
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.controls.lib.obstacle_avoid import ObstacleAvoidPlanner
+from openpilot.selfdrive.controls.lib.road_game_enhance import RoadGameEnhance
 from openpilot.selfdrive.controls.lib.ao_aa_bridge import AoAaBridge
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
@@ -523,10 +528,22 @@ def _egpu_sticky_timeout(err: BaseException | None) -> bool:
 
 
 def _egpu_diag(event: str, **fields) -> None:
-  """Best-effort diagnostic record; never let logging break the model load."""
+  """Best-effort diagnostic record; never let logging break the model load.
+
+  [EGPU_STDERR_20261214] Also one line on stderr. /data/egpu_diag.jsonl goes through egpu_log
+  behind a bare except, and modeld cloudlog does not reach /data/log/swaglog on this fork, so
+  on 2026-12-14 a whole failed load left no record anywhere. stderr is the manager pty, which
+  tmux and journald both keep.
+  """
   try:
     from openpilot.selfdrive.modeld.egpu_log import egpu, usb_snapshot
     egpu(event, usb=usb_snapshot(), **fields)
+  except Exception:
+    pass
+  try:
+    line = json.dumps({"event": event, **fields}, default=str, ensure_ascii=True)
+    sys.stderr.write("[eGPU] " + line + "\n")
+    sys.stderr.flush()
   except Exception:
     pass
 
@@ -672,6 +689,32 @@ def _startup_chestnut_decision(big_pkl) -> bool:
   # unplugged dock costs nothing and a dock that is merely late still gets its chance.
   if link_dead_marked() and not chestnut_present():
     clear_link_dead()
+  # [EGPU_DISCOVERY_20261214] A dock that is plugged in but has not finished SuperSpeed
+  # enumeration when modeld starts used to lose the whole drive: the probe answers absent and
+  # the decision is final. Wait a short grace and look again. There is no usable "we have seen
+  # a dock before" signal to gate on (cable_connected() reads false even with a working dock,
+  # and a new param name would need a rebuild), so the grace is unconditional -- 3 s at
+  # ignition is cheaper than a drive on the small model.
+  if not chestnut_present():
+    _t0 = time.monotonic()
+    while time.monotonic() - _t0 < 3.0 and not chestnut_present():
+      time.sleep(0.1)
+    if chestnut_present():
+      cloudlog.warning("egpu: chestnut enumerated %.1fs into the discovery grace"
+                       % (time.monotonic() - _t0))
+  # [EGPU_SLOW_LINK_20261214] A dock can enumerate without ever training a USB3 link: on
+  # 2026-12-14 08:06 it came up at 12 Mbps and tinygrad then died with
+  # "libusb_set_configuration: Resource busy" on every ignition. The descriptor test alone
+  # still answers "present" for such a node, so gate on the trained speed too -- a USB2
+  # link cannot carry the weights, and trying costs a full BIG_MODEL_TIMEOUT each time.
+  try:
+    slow = [n for n in chestnut_nodes() if n["speed"] < USB3_MIN_SPEED]
+  except Exception:
+    slow = []
+  if slow:
+    cloudlog.error("egpu: chestnut enumerated at %d Mbps, no usable USB3 link -- small model "
+                   "this drive; reseat the dock cable" % slow[0]["speed"])
+    return False
   return chestnut_present() or cable_connected()
 
 
@@ -726,7 +769,14 @@ def main(demo=False):
   model = None
   if CHESTNUT:
     model = load_big_model(cam_w, cam_h)
-    params.put_bool("ChestnutActive", model is not None)
+    # [EGPU_ACTIVE_PROOF_20261214] ChestnutActive used to be written here, the moment the
+    # weights were in memory, which made "loaded" and "working" the same claim: on 2026-12-14
+    # the badge was green while chestnutGpuState carried nothing but zeros. The drive now
+    # stays "loading" until a frame has actually been published (see the
+    # chestnut_startup_pending block below), and a load that returns nothing is reported as
+    # not active straight away.
+    if model is None:
+      params.put_bool("ChestnutActive", False)
 
   small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
   if model is None:
@@ -812,6 +862,12 @@ def main(demo=False):
   meta_constants = load_meta_constants()
   RELC = RoadEdgeLaneChangeController()
   AOA = AoAaBridge()
+  # [OA_WIRING_20261214] Restored verbatim from 4f6f56a9b: 4403d0b5b rewrote this file and
+  # dropped these two lines, which left obstacle_avoid.py and road_game_enhance.py with no
+  # caller at all (the UI toggle wrote a param nothing read). Both helpers are fail-safe --
+  # they return None when disabled -- and OA stays inert while ObstacleAvoidActive=0.
+  OA = ObstacleAvoidPlanner()
+  RGE = RoadGameEnhance()
   # [AO_SOURCE_20261204_STAGE] AO-only direction published to soundd, plus voice handshake state.
   # No ack -> the manoeuvre is never confirmed.
   # [AO_VOICE_PARAM_20261206] drop anything left over from the previous run so a
@@ -977,8 +1033,40 @@ def main(demo=False):
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
+      # [OA_WIRING_20261214] Restored from 4f6f56a9b. OA shifts the plan laterally around a
+      # detected obstacle; RGE does the cpv9-inspired road-scenario offsets. Both are opt-in
+      # and swallow their own exceptions so a bad frame can never take modeld down.
+      try:
+        _oa_off = OA.update(sm, model_output['plan'][0], model.constants.T_IDXS, v_ego, sm['carControl'].latActive)
+        if _oa_off is not None:
+          _pl = model_output['plan']
+          _pl[0, :, 1] += _oa_off.astype(_pl.dtype)
+          _pp = model_output.get('planplus')
+          if _pp is not None and _pp.shape[1] == _oa_off.shape[0]:
+            _pp[0, :, 1] += _oa_off.astype(_pp.dtype)
+      except Exception:
+        cloudlog.exception('obstacle_avoid wiring failed')
+      # --- road_game_enhance (cpv9-inspired, opt-in, fail-safe) ---
+      _rge_off = None
+      _rge_cap = None
+      try:
+        _rge_off, _rge_cap = RGE.update(sm, model.constants.T_IDXS, v_ego, sm['carControl'].latActive)
+        if _rge_off is not None:
+          _pl = model_output['plan']
+          _pl[0, :, 1] += _rge_off.astype(_pl.dtype)
+          _pp = model_output.get('planplus')
+          if _pp is not None and _pp.shape[1] == _rge_off.shape[0]:
+            _pp[0, :, 1] += _rge_off.astype(_pp.dtype)
+      except Exception:
+        cloudlog.exception('road_game_enhance wiring failed')
       action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
                                            partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled))
+      if _rge_cap is not None:
+        try:
+          if action.desiredAcceleration > _rge_cap:
+            action.desiredAcceleration = float(_rge_cap)
+        except Exception:
+          pass
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
@@ -1048,7 +1136,11 @@ def main(demo=False):
         # spinner can go away and a driver may engage on it
         chestnut_startup_pending = False
         params.put_bool("ChestnutLoading", False)
+        # [EGPU_ACTIVE_PROOF_20261214] A published frame is the only evidence that the big
+        # model works; nothing before this point may call it active.
+        params.put_bool("ChestnutActive", True)
         cloudlog.warning(f"egpu: first big-model frame published after {time.monotonic() - st:.1f}s")
+        _egpu_diag("first_frame", elapsed=round(time.monotonic() - st, 1))
     last_vipc_frame_id = meta_main.frame_id
 
 if __name__ == "__main__":

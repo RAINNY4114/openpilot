@@ -95,6 +95,9 @@ class ObstacleAvoidPlanner:
       "conflict": False, "why": "init",
       "aux": 0, "aux_dead": False, "lidar": "-",
     }
+    # [OA_LOG_20261214] throttling state for the diagnostic log
+    self._log_ts = 0.0
+    self._log_state = None
 
   def _load_cfg(self):
     now = time.monotonic()
@@ -294,7 +297,46 @@ class ObstacleAvoidPlanner:
     profile = np.clip(profile, -max_shift, max_shift)
     return profile, min_dist, conflict
 
+  # [OA_LOG_20261214] The planner used to compute a full diagnostic dict and then throw it
+  # away, so a drive could not be reviewed afterwards and oa_status.sh waited forever on a
+  # log file nothing created. One line per second, plus one immediately on any state change.
+  LOG_PATH = "/data/media/0/obstacle_avoid.log"
+  LOG_MAX_BYTES = 2 * 1024 * 1024
+  LOG_MIN_INTERVAL = 1.0
+
   def update(self, sm, plan, t_idxs, v_ego, lat_active):
+    out = self._update(sm, plan, t_idxs, v_ego, lat_active)
+    self._log_tick()
+    return out
+
+  def _log_tick(self):
+    try:
+      now = time.monotonic()
+      why = str(self.diag.get("why", "?")).replace(" ", "_")[:40]
+      state = (why, bool(self.diag.get("active", False)))
+      if state == self._log_state and (now - self._log_ts) < self.LOG_MIN_INTERVAL:
+        return
+      self._log_state = state
+      self._log_ts = now
+      closest = float(self.diag.get("closest", float("inf")))
+      closest_s = "inf" if closest == float("inf") else f"{closest:.1f}"
+      line = (f"t={time.time():.1f} "
+              f"active={int(bool(self.diag.get('active', False)))} "
+              f"why={why} "
+              f"n_obs={int(self.diag.get('n_obs', 0))} "
+              f"closest={closest_s} "
+              f"shift={float(self.diag.get('shift', 0.0)):.3f} "
+              f"conflict={int(bool(self.diag.get('conflict', False)))} "
+              f"aux={int(self.diag.get('aux', 0))} "
+              f"lidar={self.diag.get('lidar', '-')}\n")
+      if os.path.exists(self.LOG_PATH) and os.path.getsize(self.LOG_PATH) > self.LOG_MAX_BYTES:
+        os.replace(self.LOG_PATH, self.LOG_PATH + ".1")
+      with open(self.LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(line)
+    except Exception:
+      pass
+
+  def _update(self, sm, plan, t_idxs, v_ego, lat_active):
     try:
       cfg = self._load_cfg()
       self.diag["enabled"] = cfg["enabled"]
