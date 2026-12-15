@@ -554,13 +554,33 @@ def _egpu_diag(event: str, **fields) -> None:
 
 # [EGPU_TAXONOMY_20261214] A latched -7 / driver hang is not cleared by anything modeld can do,
 # so record it in the marker the startup probe already reads: a dead probe then skips the 12 s
-# re-enumerate that cannot fix it. Reusing /data/egpu_link_dead rather than a second file keeps
-# one answer to "is this dock worth trying", and it needs no param key (the key list is
-# compiled into params_pyx, so a new name cannot be added without a C++ rebuild).
+# re-enumerate that cannot fix it. It needs no param key (the key list is compiled into
+# params_pyx, so a new name cannot be added without a C++ rebuild).
+#
+# [EGPU_LATCHED_20261215] The link-dead marker cannot carry the latch on its own: the startup
+# probe reads a working USB control transfer as 'alive' and clears it, which is exactly the
+# state a latched -7 is in. On 2026-12-15 the -7 also arrived 7-36 s AFTER the 60 s deadline
+# (67.5 s and 95.9 s), so the main thread had already given up with err=None and never reached
+# the RESTART_REQUIRED branch at all: no marker, and every ignition paid the full 60 s again.
+# So the latch gets its own file, written by the thread that actually saw the error, and a
+# latched boot bounds the next load instead of letting it run the whole timeout.
+_EGPU_LATCHED_FILE = "/data/egpu_latched"
+_LATCHED_LOAD_TIMEOUT_S = 15.0
+
+
+def _latched_marked() -> bool:
+  return os.path.exists(_EGPU_LATCHED_FILE)
+
+
 def _write_power_cycle_marker(err) -> None:
   try:
     mark_link_dead(f"latched {type(err).__name__}: {err}"[:180])
   except Exception:
+    pass
+  try:
+    with open(_EGPU_LATCHED_FILE, "w", encoding="utf-8") as f:
+      f.write(f"{time.time():.0f} {type(err).__name__}: {err}\n")
+  except OSError:
     pass
 
 
@@ -569,10 +589,22 @@ def _clear_power_cycle_marker() -> None:
     clear_link_dead()
   except Exception:
     pass
+  try:
+    os.unlink(_EGPU_LATCHED_FILE)
+  except OSError:
+    pass
 
 
 def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, allow_reenum: bool = True):
   """Load the chestnut model, or return None. Never raises, never requests an onroad cycle."""
+  # [EGPU_LATCHED_20261215] A latched -7 costs the whole timeout and then fails anyway, so a
+  # boot that starts with the latch marker tries for a bounded time instead of the full 60 s.
+  # The try still happens: a power-cycled dock loads in ~6 s and clears the marker.
+  if _latched_marked() and timeout > _LATCHED_LOAD_TIMEOUT_S:
+    cloudlog.warning(f"egpu: last boot left the GPU latched; bounding this load to "
+                     f"{_LATCHED_LOAD_TIMEOUT_S:.0f}s instead of {timeout:.0f}s")
+    _egpu_diag("latched_bounded", timeout=_LATCHED_LOAD_TIMEOUT_S)
+    timeout = _LATCHED_LOAD_TIMEOUT_S
   slot: dict = {"model": None, "err": None, "done": threading.Event()}
 
   def _load() -> None:
@@ -629,6 +661,16 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
           raise
     except BaseException as e:  # ExceptionGroup included; the small model must still start
       slot["err"] = e
+      # [EGPU_LATCHED_20261215] The -7 can arrive after the main thread has already timed out,
+      # so the load path never saw it. Classify here, in the thread that did, and leave the
+      # latch marker for the next ignition.
+      try:
+        if classify(e) == RESTART_REQUIRED:
+          _write_power_cycle_marker(e)
+          _egpu_diag("latched", cls=RESTART_REQUIRED, elapsed=round(time.monotonic() - st, 1),
+                     err=repr(e))
+      except Exception:
+        pass
       # Report BEFORE logging: cloudlog's traceback formatting and tinygrad's teardown both
       # touch the dead link and can block for tens of seconds, which is what made the old
       # join() sit out the whole BIG_MODEL_TIMEOUT.
