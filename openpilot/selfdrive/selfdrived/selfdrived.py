@@ -66,12 +66,6 @@ _PARAM_DIR = "/data/ford_params"
 # to surface straight away as "locationd Temporary Error". Require it to persist.
 LOCATIOND_BAD_DEBOUNCE_S = 2.0
 
-# [MODEL_LAG_STARTUP_20261209] frameDropPerc is a sliding window, so it always starts high after
-# modeld loads and needs ~20 s to settle under 1%. Enabling inside that window tripped
-# modeldLagging and kicked the driver straight back out. Give the small model the same grace the
-# big model already gets.
-MODEL_LAG_STARTUP_SEC_DEFAULT = 25.0
-
 
 def _ford_num(key: str, default: float, lo: float, hi: float) -> float:
   try:
@@ -115,8 +109,6 @@ class SelfdriveD:
     self.big_model_ready_t = 0.
     self.big_model_warmup_sec = _ford_num("BigModelWarmupSec", 12.0, 5.0, 60.0)
 
-    self.startup_t = time.monotonic()
-    self.model_lag_startup_sec = _ford_num("ModelLagStartupSec", MODEL_LAG_STARTUP_SEC_DEFAULT, 0.0, 60.0)
     self.locationd_bad_since: float | None = None
 
     # Setup sockets
@@ -576,11 +568,11 @@ class SelfdriveD:
 
     # TODO: fix simulator
     if not SIMULATION or REPLAY:
-      # A hard stall (>=20% dropped) still fires immediately; the grace window only silences the
-      # 1% sliding-window noise that every cold start produces for the first ~20 s.
-      startup_settling = (time.monotonic() - self.startup_t) < self.model_lag_startup_sec
-      drop = self.sm['modelV2'].frameDropPerc
-      if drop > 1 and (drop >= 20.0 or (not big_model_settling and not startup_settling)):
+      # [EGPUCP_ALIGN_20261215] Match the egpucp branch (upstream openpilot): only a real stall
+      # (over 20% of frames dropped) raises modeldLagging. The old 1% threshold fired on the
+      # normal 1-4% sliding-window jitter of the big model and popped "TAKE CONTROL IMMEDIATELY /
+      # Driving Model Lagging" every few seconds.
+      if self.sm['modelV2'].frameDropPerc > 20:
         self.events.add(EventName.modeldLagging)
 
     # mute canBusMissing event if in Park, as it sometimes may trigger a false alarm with MADS in Paused state
