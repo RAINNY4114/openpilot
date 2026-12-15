@@ -1,0 +1,14 @@
+[Unit]
+Description=Switch comma device to vehicle WiFi hotspot when present
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/data/openpilot/system/car_wifi_switch.sh
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

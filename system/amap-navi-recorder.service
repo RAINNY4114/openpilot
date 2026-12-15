@@ -1,0 +1,13 @@
+[Unit]
+Description=Record amapNavi blind-spot bits to CSV
+After=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/venv/bin/python3 /data/openpilot/system/amap_navi_recorder.py
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
