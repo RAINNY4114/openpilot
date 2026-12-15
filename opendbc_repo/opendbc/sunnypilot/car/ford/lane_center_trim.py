@@ -91,7 +91,15 @@ _DEFAULT_ROC_PER_S = 0.02         # 1/m per second
 # the missing damping and leaves steady-state authority untouched, so centring
 # stays exactly as strong as it is.
 _DAMPING_T_S = 2.0                # lead time; 0 restores the old undamped law
-_E_DOT_FILTER_S = 0.15            # light low-pass so model noise is not amplified
+# [FORD_LCT_EDOT_FILTER_20261215] 0.15 s was not enough: the lane-centre at x=0
+# is noisy in the 0.5-2 Hz band and the 2.0 s lead term differentiates it, so the
+# trim swung +-3e-3 1/m every 0.2 s on c9 (std 1.4e-3 against a plan whose own
+# >0.5 Hz content is 0.16e-3).  Replaying c9 (v>40 km/h, 0.5 Hz split) with a
+# longer low-pass on e_dot before the lead term: 0.30 s -9% trim high / -6% cmd
+# high, 0.50 s -22% / -16%, 0.80 s -35% / -25%; |trim| only drops 6% at 0.50 s
+# and the low-frequency authority rises 3.5%.  Averaging e over 2-8 frames was
+# tried first and did nothing (the noise sits below the 3-frame boxcar).
+_E_DOT_FILTER_S = 0.50            # low-pass on e_dot so model noise is not amplified
 
 # The rate limit is a comfort knob, so it has to be expressed as a jerk budget:
 # d(kappa)/dt * v^2 is lateral jerk.  A fixed 0.02 1/m/s is gentle at 33 km/h
