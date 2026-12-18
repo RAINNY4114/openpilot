@@ -150,8 +150,27 @@ def _validate_active_bundle(params: Params, source: str, available_bundles: list
   active_bundle = _parse_active_bundle(raw_bundle)
   if active_bundle is None or _bundle_needs_reset(active_bundle, available_bundles):
     cloudlog.warning(f"Active model bundle invalid for {source}; resetting to default")
-    params.remove(key)
-    _LAST_VALIDATED_RAW[key] = None
+    default_bundle = None
+    if available_bundles:
+      try:
+        from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF, DEFAULT_MODEL_REF
+        default_ref = DEFAULT_BIG_MODEL_REF if source == "chestnut" else DEFAULT_MODEL_REF
+        for bundle in available_bundles:
+          if bundle.ref == default_ref and _bundle_is_valid_locally(bundle):
+            default_bundle = bundle
+            break
+      except Exception:
+        cloudlog.exception("[MODEL_FALLBACK_20261217] default bundle lookup failed")
+    if default_bundle is not None:
+      # [MODEL_FALLBACK_20261217] Write the default bundle back instead of leaving the slot
+      # empty: an empty qcom slot made modeld_v2 assert while building the standby small model.
+      raw_default = default_bundle.to_dict()
+      params.put(key, raw_default, block=True)
+      _LAST_VALIDATED_RAW[key] = raw_default
+      cloudlog.warning(f"Restored default model bundle for {source}: {default_bundle.displayName}")
+    else:
+      params.remove(key)
+      _LAST_VALIDATED_RAW[key] = None
   else:
     _LAST_VALIDATED_RAW[key] = raw_bundle
 

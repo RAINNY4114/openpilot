@@ -176,6 +176,8 @@ class ModelState(ModelStateBase):
     self.run_model = jits['run']
     self.run_model.captured._linear = lower_and_compile(self.run_model.captured._linear)
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize() for name, (shape, dtype, device) in jits['output_specs'].items()}
+    # [EGPU_STATE_VIEW_20261218] In-place next_state view, as in the 12-15 working build; see
+    # model_adapters.py for why upstream 6d7afaec1's buffer swap is not used on the eGPU.
     for name, next_name in self.state_pairs.items():
       state = self.input_queues[name]
       self.outputs[next_name] = input_view(state._buffer(), self.input_shapes[name][0], state.dtype, 0)

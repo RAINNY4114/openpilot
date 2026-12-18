@@ -38,3 +38,6 @@ else
 fi
 unset MAPBOX_TOKEN_FILE
 
+# [IFE1344_20261217] Match the validated IFE road output 1928x1208 -> 1344x760 with its
+# model/UI intrinsics (onemiless/openpilot e081424). Set C3XL_IFE_ROAD_SIZE=1928x1208 to disable.
+export C3XL_IFE_ROAD_SIZE="${C3XL_IFE_ROAD_SIZE:-1344x760}"

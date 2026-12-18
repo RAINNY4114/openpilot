@@ -221,7 +221,11 @@ class SelfdriveD:
       self.startup_event = None
 
     loading = self.chestnut_loading
-    if self.big_model_loading and not loading:
+    # [FORD_BIGMODEL_READY_20261217] ChestnutLoading also drops when the load FAILED and modeld
+    # fell back to the small model (ChestnutActive=False is written before it). Only announce
+    # ready when the big model is actually active, otherwise a failed load showed "Big Model
+    # Ready" for 2 s and then "Big Model Unavailable" (d4, 2026-12-17 03:45 UTC).
+    if self.big_model_loading and not loading and self.chestnut_active is True:
       self.big_model_ready_t = time.monotonic()
       self.events_sp.add(custom.OnroadEventSP.EventName.bigModelReady)
     self.big_model_loading = loading
@@ -506,20 +510,28 @@ class SelfdriveD:
       self.logged_comm_issue = None
 
     if not self.CP.notCar and not big_model_settling:  # localization has nothing to work with during the load
-      # the defaults of a message that was never received are not a localizer failure
-      if self.sm.seen['deviceMotion'] and not self.sm['deviceMotion'].posenetOK:
-        self.events.add(EventName.posenetInvalid)
       if self.sm.seen['deviceMotion']:
-        # Debounced: a stalled cameraOdometry only costs one 250 ms calibration slot, but locationd
-        # holds inputsOK=false for about a second afterwards. Report only what persists.
-        if self.sm['deviceMotion'].inputsOK:
+        # [LOCATIOND_STALE_20261216] locationd only publishes deviceMotion when cameraOdometry
+        # updates (locationd.py). When modeld stops publishing (e.g. big-model failure and
+        # fallback), the stream goes quiet and sm keeps returning the last stale message, whose
+        # inputsOK may be False. That is a modeld outage, not a locationd failure: drop the
+        # streak once the stream is no longer alive so the alert cannot stick for the whole
+        # outage (2026-12-16 05:50 drive: 90 s without modelV2 -> locationd Temporary Error).
+        if not self.sm.alive['deviceMotion']:
           self.locationd_bad_since = None
         else:
-          now = time.monotonic()
-          if self.locationd_bad_since is None:
-            self.locationd_bad_since = now
-          elif now - self.locationd_bad_since >= LOCATIOND_BAD_DEBOUNCE_S:
-            self.events.add(EventName.locationdTemporaryError)
+          if not self.sm['deviceMotion'].posenetOK:
+            self.events.add(EventName.posenetInvalid)
+          # Debounced: a stalled cameraOdometry only costs one 250 ms calibration slot, but
+          # locationd holds inputsOK=false for about a second afterwards. Report only what persists.
+          if self.sm['deviceMotion'].inputsOK:
+            self.locationd_bad_since = None
+          else:
+            now = time.monotonic()
+            if self.locationd_bad_since is None:
+              self.locationd_bad_since = now
+            elif now - self.locationd_bad_since >= LOCATIOND_BAD_DEBOUNCE_S:
+              self.events.add(EventName.locationdTemporaryError)
       if (self.sm.seen['vehicleParameters'] and not self.sm['vehicleParameters'].valid and cal_status == log.ExtrinsicsCalibration.Status.calibrated and
           not TESTING_CLOSET and (not SIMULATION or REPLAY)):
         self.events.add(EventName.paramsdTemporaryError)

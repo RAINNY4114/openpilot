@@ -1,4 +1,5 @@
 import itertools
+import os
 import numpy as np
 from dataclasses import dataclass
 
@@ -69,6 +70,32 @@ DEVICE_CAMERAS: dict[tuple[str, str], DeviceCameraConfig] = {
 }
 prods = itertools.product(('tici', 'tizi', 'mici'), (('ar0231', _ar_ox_config), ('ox03c10', _ar_ox_config), ('os04c10', _os_config)))
 DEVICE_CAMERAS.update({(d, c[0]): c[1] for d, c in prods})
+
+
+# [IFE1344_20261217] Ported from onemiless/openpilot e081424: road cameras scaled by the IFE
+# (1928x1208 -> 1344x760) keep the lens focal length, scaled independently per axis.
+@dataclass(frozen=True)
+class _IfeRoadCameraConfig(CameraConfig):
+  vertical_focal_length: float
+
+  @property
+  def intrinsics(self):
+    matrix = super().intrinsics
+    matrix[1, 1] = self.vertical_focal_length
+    return matrix
+
+
+def _ife_road_camera(camera):
+  # MNDS phase-init is zero: retain source optical centre under independent X/Y scaling.
+  return _IfeRoadCameraConfig(1344, 760, camera.focal_length * 1344 / camera.width,
+                              camera.focal_length * 760 / camera.height)
+
+
+if os.getenv('C3XL_IFE_ROAD_SIZE') == '1344x760':
+  for device in ('tici', 'tizi', 'mici'):
+    original = DEVICE_CAMERAS[(device, 'ox03c10')]
+    DEVICE_CAMERAS[(device, 'ox03c10')] = DeviceCameraConfig(
+      _ife_road_camera(original.narrow_road), original.cabin, _ife_road_camera(original.wide_road))
 
 # device/mesh : x->forward, y-> right, z->down
 # view : x->right, y->down, z->forward

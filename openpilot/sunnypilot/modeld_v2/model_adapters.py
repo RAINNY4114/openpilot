@@ -23,6 +23,15 @@ from tinygrad.tensor import Tensor
 from tinygrad.uop.ops import UOp
 
 
+# [EGPU_STATE_VIEW_20261218] The state input and next_state output share one device buffer on
+# purpose: the model writes next_state in place, so the state never has to be copied or swapped.
+# Upstream sunnypilot 6d7afaec1 (#2188, "hypothetical state pairs fix") replaced this with two
+# buffers swapped after every run.  That was the only model-runtime change pulled in by the
+# 2026-12-16 02:19 upgrade, and from the very next boot (12-16 05:50) the big model loaded and
+# published 1-10 frames and then died with `AMD failed with -7` (LIBUSB_ERROR_TIMEOUT) on every
+# boot (12-16 05:50/10:57/11:03/13:29, 12-17 05:21, 12-18 05:53), while the 12-15 drive 000001c7
+# ran 7517 frames big=True on the in-place view.  The extra next_state buffers also cost ~2 s
+# at load (Springbock next_state_feat_q alone is 8 MB).  Keep the proven in-place view here.
 def input_view(buffer: Buffer, shape: tuple[int, ...], dtype: DType, offset: int) -> Tensor:
   view = buffer.view(math.prod(shape) * dtype.itemsize, offset).ensure_allocated()
   return Tensor(UOp.from_buffer(view, dtype)).reshape(shape)
@@ -187,6 +196,7 @@ class NativeTinygradAdapter(BaseModelAdapter):
     self.frames = self.packed_input[offsets['frames']:].reshape(2, -1)
 
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize() for name, (shape, dtype, device) in self.jits['output_specs'].items()}
+    # [EGPU_STATE_VIEW_20261218] next_state is a view of the state input buffer (see input_view).
     for name, next_name in self.state_pairs.items():
       state = self.input_queues[name]
       self.outputs[next_name] = input_view(state._buffer(), self.input_shapes[name][0], state.dtype, 0)

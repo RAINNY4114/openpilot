@@ -3,6 +3,7 @@ from opendbc.testing import parameterized_class
 import unittest
 
 from opendbc.car.hyundai.values import HyundaiSafetyFlags
+from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP
 from opendbc.car.structs import CarParams
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -95,6 +96,9 @@ class TestHyundaiCanfdBase(hyundai_common.HyundaiButtonBase, common.CarSafetyTes
         self._reset_safety_hooks()
         self.assertTrue(self._rx(self.packer.make_can_msg_safety(msg, self.PT_BUS, {sig: 1})))
         self.assertFalse(self.safety.get_gas_pressed_prev())
+        if self.GAS_MSG[0] == "ACCELERATOR_BRAKE_ALT":
+          self.assertTrue(self._rx(self._user_gas_msg(1)))
+          self.assertTrue(self.safety.get_gas_pressed_prev())
 
   def test_cruise_engaged_prev(self):
     super().test_cruise_engaged_prev()

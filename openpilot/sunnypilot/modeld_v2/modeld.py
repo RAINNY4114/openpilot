@@ -49,7 +49,6 @@ from openpilot.selfdrive.controls.lib.road_game_enhance import RoadGameEnhance
 from openpilot.selfdrive.controls.lib.ao_aa_bridge import AoAaBridge
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
-from openpilot.selfdrive.modeld.egpu_telemetry import param_write_direct
 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
@@ -67,7 +66,11 @@ from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
-BIG_MODEL_TIMEOUT = 60
+# Normal eGPU loads on this device finish in ~6 s (first frame ~7.4 s). A load that has
+# not finished after 30 s is already on the -7 path, so stop blocking modelV2 and let the
+# small model start; the latch written below still bounds the next ignition to
+# _LATCHED_LOAD_TIMEOUT_S (20 s).
+BIG_MODEL_TIMEOUT = 30
 
 # [EGPU_ALIGN_20261213] One big model per drive, exactly as upstream sunnypilot sp0920xl does it:
 # load it, run it, and if a transfer ever times out, fall back to the small model and stay there.
@@ -268,6 +271,54 @@ def _find_driving_pkl(bundle):
   return None
 
 
+def _fallback_model(chestnut: bool):
+  """[MODEL_FALLBACK_20261217] Never let an empty/invalid ActiveBundle kill modeld.
+
+  On 2026-12-16 23:46 models_manager reset the qcom ActiveBundle (the selected bundle no
+  longer matched the catalog) and left the slot empty.  modeld_tinygrad had just loaded the
+  big model, then unconditionally built the standby small model, _find_driving_pkl(None)
+  returned None and the AssertionError killed the whole process: no modelV2 for the drive,
+  UI showed "Process Not Running modeld_tinygrad".  Same crash on 2026-12-16 12:24.
+  Fall back to any cached/local bundle with a real pkl on disk instead of asserting.
+  """
+  from openpilot.common.hardware.hw import Paths
+  try:
+    from openpilot.sunnypilot.models.fetcher import get_cached_bundles
+    from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL_REF, DEFAULT_MODEL_REF
+    prefer = DEFAULT_BIG_MODEL_REF if chestnut else DEFAULT_MODEL_REF
+    sources = ("chestnut",) if chestnut else ("qcom",)
+    bundles = []
+    params = Params()
+    for src in sources:
+      try:
+        bundles += get_cached_bundles(params, src)
+      except Exception:
+        pass
+    for b in bundles:
+      if b.ref == prefer:
+        p = _find_driving_pkl(b)
+        if p is not None:
+          return b, p
+    for b in bundles:
+      p = _find_driving_pkl(b)
+      if p is not None:
+        return b, p
+  except Exception:
+    cloudlog.exception("[MODEL_FALLBACK_20261217] cached catalog lookup failed")
+  if not chestnut:
+    try:
+      model_root = Paths.model_root()
+      for name in sorted(os.listdir(model_root)):
+        if not name.startswith("driving_") or not name.endswith("_tinygrad.pkl") or "warp" in name:
+          continue
+        p = os.path.join(model_root, name)
+        if _pkl_exists(p):
+          return None, p
+    except Exception:
+      cloudlog.exception("[MODEL_FALLBACK_20261217] model directory scan failed")
+  return None, None
+
+
 # [AO_VOICE_PARAM_20261206] AOVoiceRequest / AOVoiceAck are NOT registered in
 # params_keys.h, so the compiled libparams rejects them with UnknownKeyName.
 # modeld swallowed that exception, so the AO voice handshake never completed and
@@ -329,6 +380,14 @@ class ModelState(ModelStateBase):
       model_bundle = None
     else:
       model_bundle = get_active_bundle(chestnut=chestnut)
+    pkl_path = _find_driving_pkl(model_bundle)
+    if pkl_path is None:
+      fb_bundle, pkl_path = _fallback_model(chestnut)
+      if fb_bundle is not None:
+        model_bundle = fb_bundle
+      if pkl_path is not None:
+        cloudlog.warning(f"[MODEL_FALLBACK_20261217] no usable active bundle for "
+                         f"{'chestnut' if chestnut else 'small model'}; falling back to {pkl_path}")
     self.generation = model_bundle.generation if model_bundle is not None else None
     overrides = {override.key: override.value for override in model_bundle.overrides} if model_bundle else {}
 
@@ -338,7 +397,6 @@ class ModelState(ModelStateBase):
     self.PLANPLUS_CONTROL: float = 1.0
     self.chestnut = chestnut
 
-    pkl_path = _find_driving_pkl(model_bundle)
     assert pkl_path is not None, f"No driving pkl found for {'chestnut' if chestnut else 'small model'} — all models must be compiled with compile_modeld.py"
     self._init_combined(pkl_path, cam_w, cam_h, model_bundle)
 
@@ -379,6 +437,13 @@ class ModelState(ModelStateBase):
     self.run(dummy_frames, transforms, dummy_inputs)
     self.adapter.reset_warmup_buffers()
     self.prev_desire[:] = 0
+
+  def clear_turn_desire(self) -> None:
+    for name, queue in self.adapter.input_queues.items():
+      if 'desire' in name and queue.shape[-1] == self.constants.DESIRE_LEN:
+        # written through the host mapping: a tensor op here compiles a kernel mid-drive, ~0.5 s on the first turn
+        history = np.frombuffer(queue.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=queue.dtype.fmt).reshape(queue.shape)
+        history[..., [log.Desire.turnLeft, log.Desire.turnRight]] = 0
 
   @property
   def mlsim(self) -> bool:
@@ -565,7 +630,18 @@ def _egpu_diag(event: str, **fields) -> None:
 # So the latch gets its own file, written by the thread that actually saw the error, and a
 # latched boot bounds the next load instead of letting it run the whole timeout.
 _EGPU_LATCHED_FILE = "/data/egpu_latched"
-_LATCHED_LOAD_TIMEOUT_S = 15.0
+# [EGPU_LATCH_MARGIN_20261216] 15 s left 0.5 s of headroom: on 2026-12-16 10:06 a latched boot
+# took 14.5 s to reach load_ok, so a slightly slower healthy load would have been killed by the
+# bound and re-latched. 20 s still caps the ignition cost of a dead dock well below the 60 s
+# full timeout while giving a real load room to finish.
+_LATCHED_LOAD_TIMEOUT_S = 20.0
+# [EGPU_STALL_20261218] Failed big models are kept referenced for the rest of the process.
+# Releasing one runs AMDAllocator._free -> Device['AMD'].synchronize()/free on a link whose
+# error word is already -7; on 2026-12-18 05:53 and 2026-12-16 05:50 the fallback itself then
+# blocked modelV2 for ~90 s (22.7 s -> 113.3 s on route 000001de) while the car was moving.
+# Keeping the object alive skips that teardown; nothing touches the dead card after fallback
+# (chestnut_state.big is cleared, so no SMU reads either).
+_DEAD_MODELS: list = []
 
 
 def _latched_marked() -> bool:
@@ -605,7 +681,7 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
                      f"{_LATCHED_LOAD_TIMEOUT_S:.0f}s instead of {timeout:.0f}s")
     _egpu_diag("latched_bounded", timeout=_LATCHED_LOAD_TIMEOUT_S)
     timeout = _LATCHED_LOAD_TIMEOUT_S
-  slot: dict = {"model": None, "err": None, "done": threading.Event()}
+  slot: dict = {"model": None, "err": None, "done": threading.Event(), "abandoned": threading.Event()}
 
   def _load() -> None:
     st = time.monotonic()
@@ -622,6 +698,11 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
       if chestnut_probe() == 'dead':
         raise RuntimeError('egpu link dead: control transfer timed out')
       for attempt in range(2):
+        # [EGPU_ABANDON_20261218] Once the main thread has timed out it has already started the
+        # small model, so a retry/rebuild here would only fight the drive for the dead card.
+        if slot["abandoned"].is_set():
+          slot["done"].set()
+          return
         try:
           m = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=True)
           m.warmup()
@@ -632,8 +713,20 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
           # fails identically the second time and just costs the driver the extra seconds.
           if attempt or not _egpu_sticky_timeout(e):
             raise
+          # [EGPU_ABANDON_20261218] reset_egpu() and usb_reenumerate() are ignition-time recovery:
+          # they write registers over the link and re-authorise usb3/usb4, and the latter can take
+          # ~30 s. On 2026-12-18 the -7 arrived 95.9 s after load start -- 1.5 min into the drive,
+          # long after the main loop had fallen back to the small model -- and the abandoned thread
+          # ran exactly that recovery anyway: the hub re-authorise knocked the dock off the bus
+          # (chestnutPresent true -> false) and modelV2 frame drops jumped to 0.9-2.9% for ~60 s.
+          # The main thread already deferred recovery to the next ignition's startup probe; the
+          # thread that actually sees the late error must honour the same rule.
+          if slot["abandoned"].is_set():
+            raise
           if reset_egpu():
             _egpu_diag("load_reset", err=repr(e), elapsed=round(time.monotonic() - st, 1))
+            if slot["abandoned"].is_set():
+              raise
             cloudlog.error(f"egpu: sticky link timeout after {time.monotonic() - st:.1f}s "
                            f"({e!r}); reset the card, loading again")
             # [EGPU_FORGET_20261213] The half-built ModelState left `Device['AMD']` in the cache
@@ -648,13 +741,15 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
           # raised, and the drive ran on the small model with the card still enumerated. Making
           # the controller re-discover the port is the only move that can put it back, and the
           # load only ever happens at ignition with the car parked, so blocking here is safe.
+          if slot["abandoned"].is_set():
+            raise
           _egpu_diag("load_reenum", err=repr(e), elapsed=round(time.monotonic() - st, 1))
           cloudlog.error(f"egpu: reset failed after {time.monotonic() - st:.1f}s ({e!r}); "
                          f"re-enumerating the port, loading again")
           # --force: a brown-out makes the dock read as "no cable" on extcon, and the helper
           # skips by default when it sees neither a device nor a cable -- which is exactly the
           # state we are trying to recover from here.
-          if allow_reenum and usb_reenumerate(timeout=12.0, force=True):
+          if allow_reenum and not slot["abandoned"].is_set() and usb_reenumerate(timeout=12.0, force=True):
             # the handle died with the old enumeration; a rebuild must not inherit it
             _forget_amd_device()
             continue
@@ -675,7 +770,13 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
       # touch the dead link and can block for tens of seconds, which is what made the old
       # join() sit out the whole BIG_MODEL_TIMEOUT.
       slot["done"].set()
-      cloudlog.exception("chestnut load failed")
+      if slot["abandoned"].is_set():
+        # [EGPU_ABANDON_20261218] The drive is already running on the small model: one line is
+        # enough, the traceback formatting/teardown here is what used to stall modeld's loop.
+        cloudlog.error(f"egpu: abandoned load failed after {time.monotonic() - st:.1f}s ({e!r}); "
+                       f"small model keeps running, recovery left to the next ignition")
+      else:
+        cloudlog.exception("chestnut load failed")
       return
     slot["model"] = m
     slot["done"].set()
@@ -683,16 +784,17 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
   def _attempt(deadline: float):
     slot["model"], slot["err"] = None, None
     slot["done"].clear()
+    slot["abandoned"].clear()
     threading.Thread(target=_load, daemon=True).start()
     # Return as soon as the loader reports a result. The old code joined for the full timeout,
     # which on a dead link meant waiting out a thread stuck in tinygrad's teardown.
     while not slot["done"].is_set() and time.monotonic() < deadline:
       time.sleep(0.05)
-    return slot["model"], slot["err"]
+    return slot["model"], slot["err"], slot["done"].is_set()
 
   st = time.monotonic()
   _egpu_diag("load_start", timeout=timeout)
-  model, err = _attempt(st + timeout)
+  model, err, finished = _attempt(st + timeout)
   # [EGPU_TAXONOMY_20261214] Retry only what a retry can fix. This used to retry everything that
   # was not a marked link death, so a latched -7 spent a second full attempt and then failed the
   # same way (2026-12-14 14:21:36 and 14:27:02). -7 and a driver hang need a new boot; an
@@ -706,7 +808,7 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
     _egpu_diag("load_fail", err=repr(err), cls=cls, elapsed=round(time.monotonic() - st, 1),
                link_dead=False, retry=True)
     time.sleep(_EGPU_RETRY_GAP_S)
-    model, err = _attempt(time.monotonic() + timeout)
+    model, err, finished = _attempt(time.monotonic() + timeout)
     cls = classify(err) if err is not None else None
   if model is None:
     dead = _egpu_link_dead(err)
@@ -719,12 +821,28 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
       _write_power_cycle_marker(err)
       cloudlog.error("egpu: latched link timeout -- only a power cycle clears it, "
                      "not another load attempt")
-    if err is None:
-      # [EGPU_REENUMLOAD_20261212] The loader never reported back, so tinygrad is wedged on the
-      # link and this drive is lost either way. Kick off a re-enumeration in the background so the
-      # card is back on the bus for the next ignition instead of staying dark until the dock is
-      # physically unplugged. Async: modelV2 has to start now.
-      cloudlog.warning("egpu: loader wedged, re-enumerating in the background for the next boot")
+    if err is None and not finished:
+      # [EGPU_LATCHED_20261215] The loader thread is still inside tinygrad when the deadline
+      # expires; its -7 arrives later and used to be lost if the drive ended first. Record the
+      # timeout here, on the main thread, so the next ignition is bounded to _LATCHED_LOAD_TIMEOUT_S
+      # (20 s) even if the daemon thread never gets to write its own marker.
+      timeout_err = TimeoutError(f"big model load exceeded {timeout:.0f}s deadline")
+      _write_power_cycle_marker(timeout_err)
+      _egpu_diag("timeout_latched", timeout=timeout, elapsed=round(time.monotonic() - st, 1))
+      # [EGPU_ABANDON_20261218] Mark the still-running loader thread abandoned before logging: it
+      # must not run reset_egpu()/usb_reenumerate() when its late -7 finally arrives, because by
+      # then the car may be moving on the small model (see the note in _load).
+      slot["abandoned"].set()
+      # Do NOT start a second USB re-enumeration while the loader thread may still own the
+      # device: the previous code ran this concurrently with tinygrad's own recovery, which can
+      # reset the port under a live transfer. Next ignition's startup probe does the recovery.
+      cloudlog.warning("egpu: loader still running after timeout; deferring USB re-enumeration "
+                       "to the next startup probe")
+    elif err is None and finished:
+      # The loader reported no error but returned no model. That is still a failed load; leave
+      # a latch and try the normal recovery only after the thread has actually exited.
+      _write_power_cycle_marker(RuntimeError("big model loader returned no model"))
+      cloudlog.warning("egpu: loader exited without a model; re-enumerating for the next boot")
       usb_reenumerate_async(timeout=10.0)
   else:
     _egpu_diag("load_ok", elapsed=round(time.monotonic() - st, 1))
@@ -764,7 +882,25 @@ def _startup_chestnut_decision(big_pkl) -> bool:
     return False
   # 'absent': unplugged, or /dev perms are not set yet. Keep the old descriptor test so an
   # unplugged dock costs nothing and a dock that is merely late still gets its chance.
+  # [EGPU_REENUM_ABSENT_20261216] A card that died with a -7 also ends up off the bus: on
+  # 2026-12-16 13:32 the dock dropped off after the -7 and never re-enumerated on its own, so
+  # every later ignition saw 'absent' and cleared the dead marker without trying anything.
+  # A controller rebind (the only stage that drops VBUS) is the one move that can bring such a
+  # card back, so try it once with a short budget when the marker says the card died. The
+  # marker is cleared either way so a dock that is genuinely unplugged costs this only once;
+  # 'alive' falls through to the speed gate below, so a 12 Mbps re-enumeration is still rejected.
   if link_dead_marked() and not chestnut_present():
+    cloudlog.warning("egpu: card was marked dead and is off the bus, one forced re-enumerate "
+                     "before giving up")
+    _egpu_diag("startup_reenum", timeout=10.0)
+    usb_reenumerate(timeout=10.0, force=True)
+    probe = chestnut_probe()
+    if probe == 'dead':
+      mark_link_dead("startup probe after re-enumerate: control transfer timed out")
+      cloudlog.error("egpu: link is still dead after re-enumerate -- small model from the start")
+      return False
+    if probe == 'alive':
+      cloudlog.warning("egpu: card is back after the startup re-enumerate")
     clear_link_dead()
   # [EGPU_DISCOVERY_20261214] A dock that is plugged in but has not finished SuperSpeed
   # enumeration when modeld starts used to lose the whole drive: the probe answers absent and
@@ -855,7 +991,14 @@ def main(demo=False):
     if model is None:
       params.put_bool("ChestnutActive", False)
 
-  small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
+  small_model = None
+  if model is None or CHESTNUT:
+    try:
+      small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False)
+    except Exception:
+      cloudlog.exception("[MODEL_FALLBACK_20261217] standby small model failed to load")
+      if model is None:
+        raise
   if model is None:
     model = small_model
 
@@ -902,10 +1045,6 @@ def main(demo=False):
   big_start = time.monotonic()
   slow_frames = 0
   slow_log_at = 0.0
-  # last (power, temp) mirrored into dp_egpu_power / dp_egpu_temp, so the sidebar's line keeps
-  # working without a second reader on the link
-  egpu_param_last: tuple[int, int] | None = None
-
   # setup filter to track dropped frames
   frame_dropped_filter = FirstOrderFilter(0., 10., 1. / model.constants.MODEL_FREQ)
   frame_id = 0
@@ -957,6 +1096,7 @@ def main(demo=False):
   _ao_voice_check_n = 0
   blendful = Blendful()
   blendful_enabled = False
+  turn_clear_pending = False
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -1072,7 +1212,11 @@ def main(demo=False):
         _write_power_cycle_marker(e)
       params.put_bool("ChestnutActive", False)
       assert small_model is not None
+      _dead_kept = time.monotonic()
+      _DEAD_MODELS.append(model)
       model = small_model
+      cloudlog.warning(f"egpu: small model took over in {time.monotonic() - _dead_kept:.2f}s "
+                       f"(failed big model retained, {len(_DEAD_MODELS)} retained)")
       if chestnut_state is not None:
         chestnut_state.big = False
       run_count = 0
@@ -1094,20 +1238,6 @@ def main(demo=False):
           slow_log_at = mt2
           cloudlog.warning(f"egpu: slow inference {model_execution_time * 1000:.0f} ms "
                            f"(frame {big_frames}, {slow_frames} slow so far)")
-      # [EGPU_ALIGN_20261213] Mirror the numbers ChestnutGpuState just read into the two files the
-      # sidebar reads. It refreshes its own metrics once every 100 sends (~25 s), so this writes at
-      # most that often and only when a rounded value moved: no USB traffic, no flash churn.
-      _m = chestnut_state.metrics if chestnut_state is not None else None
-      if _m:
-        try:
-          _val = (int(round(_m['powerDrawW'])), int(round(_m['tempC'])))
-          if _val != egpu_param_last:
-            egpu_param_last = _val
-            param_write_direct("dp_egpu_power", _val[0])
-            param_write_direct("dp_egpu_temp", _val[1])
-        except (KeyError, TypeError, ValueError):
-          pass
-
     if model_output is not None:
       modelv2_send = messaging.new_message('modelV2')
       drivingdata_send = messaging.new_message('drivingModelData')
@@ -1188,6 +1318,7 @@ def main(demo=False):
               pass
       except Exception:
         pass
+      turn_active = DH.turn_frames > 0
       try:
         DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
                   auto_lane_change_direction=_ao_aa.direction,
@@ -1196,6 +1327,12 @@ def main(demo=False):
       except Exception:
         cloudlog.exception('auto lane change injection failed')
         DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge)
+      # a re-pulse sent late in a turn outlives it and reads as another turn coming: drop it once the model has finished the turn
+      turn_clear_pending = (turn_clear_pending or turn_active) and DH.turn_frames == 0
+      if turn_clear_pending and desire_state[log.Desire.turnLeft] + desire_state[log.Desire.turnRight] < 0.1:
+        turn_clear_pending = False
+        for turn_model in filter(None, (model, small_model)):
+          turn_model.clear_turn_desire()
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
@@ -1219,10 +1356,13 @@ def main(demo=False):
         # [EGPU_LOADING_FLAG_20261213] first frame is out: the card is actually producing, so the
         # spinner can go away and a driver may engage on it
         chestnut_startup_pending = False
-        params.put_bool("ChestnutLoading", False)
         # [EGPU_ACTIVE_PROOF_20261214] A published frame is the only evidence that the big
         # model works; nothing before this point may call it active.
+        # [FORD_BIGMODEL_READY_20261217] Active is written BEFORE Loading is cleared, so
+        # selfdrived can never see the loading edge while ChestnutActive is still unset (it
+        # only raises bigModelReady when ChestnutActive is True).
         params.put_bool("ChestnutActive", True)
+        params.put_bool("ChestnutLoading", False)
         cloudlog.warning(f"egpu: first big-model frame published after {time.monotonic() - st:.1f}s")
         _egpu_diag("first_frame", elapsed=round(time.monotonic() - st, 1))
     last_vipc_frame_id = meta_main.frame_id

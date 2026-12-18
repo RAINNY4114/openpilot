@@ -194,13 +194,28 @@ fi
 if [ -w /sys/bus/platform/drivers/xhci-hcd/unbind ]; then
   if echo "$CTRL" >/sys/bus/platform/drivers/xhci-hcd/unbind 2>/dev/null; then
     log "unbound $CTRL"
+    # [EGPU_REBIND_20261216] On 2026-12-15 every controller rebind failed because the
+    # script tried to bind before restoring mode=host and threw away the kernel error.
+    # Put the controller back in host mode first, then retry the bind and keep the error
+    # in the log so a failed recovery is diagnosable without a serial console.
+    [ -w "$MODE" ] && echo host >"$MODE" 2>/dev/null && log "mode -> host before rebind"
     sleep 1.5
-    if echo "$CTRL" >/sys/bus/platform/drivers/xhci-hcd/bind 2>/dev/null; then
-      log "bound $CTRL"
-    else
-      log "rebind of $CTRL failed"
+    bound=0
+    for attempt in 1 2 3; do
+      bind_err=$(echo "$CTRL" >/sys/bus/platform/drivers/xhci-hcd/bind 2>&1)
+      bind_rc=$?
+      if [ "$bind_rc" -eq 0 ]; then
+        bound=1
+        log "bound $CTRL (attempt $attempt)"
+        break
+      fi
+      log "rebind attempt $attempt failed rc=$bind_rc: ${bind_err:-no output}"
+      [ -w "$MODE" ] && echo host >"$MODE" 2>/dev/null
+      sleep 1
+    done
+    if [ "$bound" != 1 ]; then
+      log "rebind of $CTRL failed after 3 attempts"
     fi
-    [ -w "$MODE" ] && echo host >"$MODE" 2>/dev/null
     # With nothing attached the odds of a rebind conjuring the device are low, so cap the wait:
     # the caller is the model loop and every second spent here is a second of no modelV2.
     budget=$(remain)

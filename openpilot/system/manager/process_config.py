@@ -103,15 +103,16 @@ def egpu_ready() -> bool:
   return ok
 
 def is_tinygrad_model(started, params, CP: car.CarParams) -> bool:
-  if get_active_model_runner(params, not started) != custom.ModelManagerSP.Runner.tinygrad:
-    return False
-  return egpu_ready()
+  """Check if the active model runner is tinygrad."""
+  # [MODEL_SELECTION_20261217] Follow the selected model bundles (big=chestnut slot,
+  # small=qcom slot) instead of routing to stock modeld whenever the eGPU is absent:
+  # modeld_tinygrad itself tries the selected big model when chestnut is present and
+  # otherwise runs the selected small model bundle on QCOM.
+  return bool(get_active_model_runner(params, not started) == custom.ModelManagerSP.Runner.tinygrad)
 
 def is_stock_model(started, params, CP: car.CarParams) -> bool:
-  runner = get_active_model_runner(params, not started)
-  if runner == custom.ModelManagerSP.Runner.stock:
-    return True
-  return runner == custom.ModelManagerSP.Runner.tinygrad and not egpu_ready()
+  """Check if the active model runner is stock."""
+  return bool(get_active_model_runner(params, not started) == custom.ModelManagerSP.Runner.stock)
 
 def mapd_ready(started: bool, params: Params, CP: car.CarParams) -> bool:
   return bool(os.path.exists(Paths.mapd_root()))

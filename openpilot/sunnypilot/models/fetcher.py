@@ -5,6 +5,8 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import json
+import os
 import time
 import requests
 from requests.exceptions import (SSLError, RequestException, HTTPError)
@@ -12,6 +14,41 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.models.helpers import is_bundle_version_compatible
 from openpilot.cereal import custom
+
+# [LOCAL_MODEL_BUNDLES_20261216] Extra bundles that are not in the sunnypilot-models
+# catalog yet (e.g. a model taken straight from commaai/openpilot master and
+# recompiled locally) can be listed in this JSON file. Format is the same as
+# driving_models_v26.json but keyed by source:
+#   {"qcom": [<bundle>, ...], "chestnut": [<bundle>, ...]}
+# They are merged into every catalog read so the manager/UI accept and keep
+# them as active bundles across remote cache refreshes.
+LOCAL_BUNDLES_PATH = "/data/ford_params/model_bundles_local.json"
+
+
+def _local_bundles_raw(source: str) -> list:
+  try:
+    with open(LOCAL_BUNDLES_PATH, encoding="utf-8") as f:
+      data = json.load(f)
+  except FileNotFoundError:
+    return []
+  except Exception as e:
+    cloudlog.warning(f"Failed to read local model bundles {LOCAL_BUNDLES_PATH}: {e}")
+    return []
+  entries = data.get(source, []) if isinstance(data, dict) else []
+  return entries if isinstance(entries, list) else []
+
+
+def _merge_local_bundles(source: str, bundles: list) -> list:
+  entries = _local_bundles_raw(source)
+  if not entries:
+    return bundles
+  try:
+    local = ModelParser.parse_models({"bundles": entries})
+  except Exception as e:
+    cloudlog.warning(f"Failed to parse local model bundles for {source}: {e}")
+    return bundles
+  seen = {b.ref for b in bundles if b.ref}
+  return bundles + [b for b in local if not b.ref or b.ref not in seen]
 
 
 class ModelParser:
@@ -112,8 +149,12 @@ class ModelCache:
 
 class ModelFetcher:
   """Handles fetching and caching of model data from remote source"""
+  # [MODEL_CATALOG_V26_20261217] v26 is the small-model list that keeps the Kronos family
+  # (MK/MKM/MLK/MMMK, idx 80-83) and adds ALK (idx 84); v27 dropped Kronos. v26 has no
+  # Crumbly Cheddar/Scarab (ref 8892f177) entry, so the Scarab bundle is merged in from
+  # model_bundles_local.json; the chestnut list (v28) already carries Springbock (ref 2acfece9).
   MODEL_URL = "https://raw.githubusercontent.com/sunnypilot/sunnypilot-models/refs/heads/gh-pages/docs/driving_models_v26.json"
-  MODEL_URL_CHESTNUT = "https://raw.githubusercontent.com/sunnypilot/sunnypilot-models/refs/heads/gh-pages/docs/driving_models_chestnut_v29.json"
+  MODEL_URL_CHESTNUT = "https://raw.githubusercontent.com/sunnypilot/sunnypilot-models/refs/heads/gh-pages/docs/driving_models_chestnut_v28.json"
 
   MODEL_SOURCES = {
     "qcom": (MODEL_URL, ""),
@@ -196,7 +237,7 @@ class ModelFetcher:
         else:
           if parsed:
             cloudlog.debug(f"Using valid cached models data for source {source}")
-            return parsed
+            return _merge_local_bundles(source, parsed)
           # a source-matching cache that yields no valid bundles is stale (e.g. an old
           # manifest version) - do not trust it, refetch so the source is repopulated
           cloudlog.warning(f"Cached models for {source} have no valid bundles; refetching")
@@ -206,16 +247,16 @@ class ModelFetcher:
 
     fetched_bundles = self._fetch_and_cache_models(source)
     if fetched_bundles is not None:
-      return fetched_bundles
+      return _merge_local_bundles(source, fetched_bundles)
 
     if not cached_data:
       cloudlog.warning("Failed to fetch fresh data and no cache available")
 
     cloudlog.warning("Failed to fetch fresh data. Using expired cache as fallback")
     try:
-      return self.model_parser.parse_models(cached_data)
+      return _merge_local_bundles(source, self.model_parser.parse_models(cached_data))
     except Exception:
-      return []
+      return _merge_local_bundles(source, [])
 
 
 def get_cached_bundles(params: Params, source: str) -> list[custom.ModelManagerSP.ModelBundle]:
@@ -226,12 +267,12 @@ def get_cached_bundles(params: Params, source: str) -> list[custom.ModelManagerS
   _, suffix = ModelFetcher.MODEL_SOURCES[source]
   cached_data = params.get(f"ModelManager_ModelsCache{suffix}")
   if not cached_data:
-    return []
+    return _merge_local_bundles(source, [])
   try:
-    return ModelParser.parse_models(cached_data)
+    return _merge_local_bundles(source, ModelParser.parse_models(cached_data))
   except Exception as e:
     cloudlog.warning(f"Failed to parse cached models for source {source}: {e}")
-    return []
+    return _merge_local_bundles(source, [])
 
 
 if __name__ == "__main__":

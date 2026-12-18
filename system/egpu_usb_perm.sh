@@ -11,7 +11,11 @@ fi
 
 if [ -f "$PIDFILE" ]; then
   OLD=$(cat "$PIDFILE" 2>/dev/null || echo 0)
-  if [ -n "$OLD" ] && [ "$OLD" != "$$" ] && kill -0 "$OLD" 2>/dev/null; then
+  # [EGPU_PERM_PIDFIX_20261216] kill -0 alone treats a reused PID as a live
+  # daemon: after the 06:00 UTC restart pid 969 belonged to an unrelated
+  # process, so every launch_env start exited "already running" and nothing
+  # restored mode=host.  Require the PID to actually be this script.
+  if [ -n "$OLD" ] && [ "$OLD" != "$$" ] && [ -r "/proc/$OLD/cmdline" ] &&      tr '\0' ' ' < "/proc/$OLD/cmdline" 2>/dev/null | grep -q 'egpu_usb_perm'; then
     echo "$(date -u +%FT%TZ) already running pid=$OLD, exit" >>"$LOG"
     exit 0
   fi

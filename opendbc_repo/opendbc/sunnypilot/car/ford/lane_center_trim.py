@@ -69,11 +69,17 @@ _WIDTH_TOLERANCE_BP = (2.0, 2.4, 3.4, 4.4)
 _WIDTH_TOLERANCE_V = (0.0, 0.90, 0.90, 0.60)
 
 # Speed ramp (reuses curvature-mode centering authority envelope)
-_SPEED_RAMP_BP = (0.0, 3.0, 6.0)  # m/s  [LCT_LOWSPEED_20261205] 20-40 km/h centering authority
+_SPEED_RAMP_BP = (0.0, 1.0, 3.0)  # m/s  [LCT_LOWSPEED_20261218] 0-11 km/h ramp: launch centering authority
 _SPEED_RAMP_V = (0.0, 0.0, 1.0)
 
 _LOOKAHEAD_MIN_M = 8.0
 _LOOKAHEAD_MAX_M = 35.0
+# [OPT_ANGLE_LCT_WEAVE_20261216] 0.008 was raised on 12-16 to give <30 km/h more trim
+# authority (0.004 saturated 33% of those frames), but it also doubled the trim's response
+# to the 0.2-0.6 Hz lane-centre noise: on d1/d2 clean 40-60 km/h the trim reached 1.30e-3
+# RMS against a plan of 0.72e-3 and the +/-0.002 deviation budget clipped 46-66% of frames.
+# Replaying those logs, 0.004 cuts trim 0.2-0.6 Hz and 0.6-1.5 Hz RMS by 19-25% (with
+# pos_gain 1.0 by 34-37% / 23-35%) while clean-window |off| stays at 0.07 m.  Restore 0.004.
 _MAX_RAW_CORRECTION = 0.004
 _DEFAULT_TAU_S = 0.08
 _DEFAULT_ROC_PER_S = 0.02         # 1/m per second
@@ -309,9 +315,16 @@ class LaneCenterTrim:
       room = max(self.latacc_cap / (v_ego * v_ego) - abs(kappa_cmd), 0.0)
       target = float(np.clip(target, -room, room))
 
+    # [LCT_LOWSPEED_20261218] Below ~30 km/h the 2 s tau / 0.0008 roc highway
+    # tuning left the trim crawling while the lane offset was 10-20 cm. Give the
+    # low-speed range a faster response (tau <= 0.30 s, roc >= 0.006/s) and blend
+    # back to the highway tuning between 21.6 and 30 km/h.
+    low = float(np.clip((8.33 - v_ego) / 2.33, 0.0, 1.0))
     tau = self.tau_s * (1.0 - (1.0 - _CURVE_TAU_SCALE) * g)
+    tau = tau * (1.0 - low) + min(tau, 0.30) * low
     alpha = 1.0 - np.exp(-dt / max(tau, 1e-3))
     roc_per_s = min(self.roc_per_s, _JERK_BUDGET / max(v_ego * v_ego, 1.0))
+    roc_per_s = roc_per_s * (1.0 - low) + max(roc_per_s, 0.006) * low
     roc = roc_per_s * (1.0 + (_CURVE_ROC_SCALE - 1.0) * g) * dt
     filtered = float(alpha * target + (1.0 - alpha) * self._correction)
     self._correction = float(np.clip(filtered, self._correction - roc,

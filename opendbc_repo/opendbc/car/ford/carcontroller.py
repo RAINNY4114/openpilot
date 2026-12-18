@@ -61,6 +61,28 @@ _EXIT_FALLING_DK = 0.010
 # feeds c2 straight to CAN without the in-curve alpha scaling, so cap the trim
 # increment there: 0.0015 1/m is ~1.18 m/s^2 at 28 m/s, well inside the 2.8 cap.
 _LCT_STRAIGHT_CLIP = 0.0015
+# [FORD_LCT_LOWSPEED_20261216] 0.0015 is the right cap at 28 m/s (1.18 m/s^2) but
+# only 0.12 m/s^2 at 9.7 m/s, so at 30-40 km/h it clipped 69-77% of the frames
+# while the offset stayed at ~0.2 m (the law asks e/L^2 = 2.1e-3 there).  Hold
+# the same lateral-acceleration ceiling below 28 m/s and cap it at the trim's own
+# 0.004 1/m, so above 28 m/s nothing changes.
+_STRAIGHT_LATACC = _LCT_STRAIGHT_CLIP * 28.0 * 28.0
+# [OPT_ANGLE_LCT_WEAVE_20261216] 0.008 doubled the straight-branch trim cap together
+# with _MAX_RAW_CORRECTION.  On d1/d2 clean 40-60 km/h the trim then chased the 0.2-0.6 Hz
+# lane-centre noise (trim 1.30e-3 RMS vs the plan's 0.72e-3) and saturated the +/-0.002
+# deviation budget on 46-66% of frames.  Replaying the same logs: 0.004 cuts the trim's
+# 0.2-0.6 Hz and 0.6-1.5 Hz RMS by 19-25% (together with pos_gain 1.0 by 34-37% / 23-35%)
+# while clean-window |off| stays at 0.07 m.  Back to 0.004, aligned with _MAX_RAW_CORRECTION.
+_STRAIGHT_CLIP_MAX = 0.004
+# [FORD_LCT_LOWSPEED_20261216] The startup zeroing below used self.min_v (8 m/s
+# = 29 km/h), so every frame under 29 km/h discarded the trim AND the path
+# curvature: on routes ca/cb (median 17.5 km/h) 90-100% of the 20-30 km/h frames
+# output c2 ~= 0 while the trim asked for 0.5-1.9e-3, and the lane offset sat at
+# 0.21-0.24 m.  The rightward pull it was written for happens at launch, so stop
+# zeroing at 3 m/s (11 km/h); above that the straight branch tracks k_plan +
+# trim exactly as it already does above 29 km/h.  The path-angle gate keeps its
+# own min_v, so c1 stays off below 29 km/h.
+_LCT_ZERO_V = 0.0  # [LOWSPEED_LAUNCH_20261218] blend c2 by v/3 instead of hard zeroing below 3 m/s
 
 # Lateral tick period. FordPathAngleGate.update() runs inside
 # `frame % STEER_STEP == 0`; with STEER_STEP = 5 that is 20 Hz, NOT the 100 Hz
@@ -114,6 +136,12 @@ def _read_param(name, default, cast=float):
   except Exception:
     return default
 
+def _enum_ordinal(value) -> int | None:
+  """Read pycapnp's ordinal; also accept integer-backed test/replay enums."""
+  raw = getattr(value, "raw", value)
+  return int(raw) if isinstance(raw, (int, np.integer)) and not isinstance(raw, (bool, np.bool_)) else None
+
+
 class FordPathAngleGate:
 
   _PA_SPEEDS = (9., 10., 15., 25.)
@@ -123,10 +151,19 @@ class FordPathAngleGate:
   _FREQ = 20.0
   _MARGIN = 0.85
   _PA_MARGIN = 0.95
+  # [FORD_DUAL_GAIN_20261216] BluePilot bp-7.1 curvature-dependent path-angle gain:
+  # low curvature (straight-line) -> high curvature (bend), interpolated in |kappa|
+  # over 0.0007..0.0010. gain_low == gain_high == gain and damp_low == 1.0
+  # reproduces the old single-gain behaviour exactly.
+  _GAIN_CURV_BP = (0.0007, 0.0010)
+  _GAIN_V_BP = (13.5, 26.82)
 
   def __init__(self):
     self.mode = 0
     self.gain = 1.05
+    self.gain_low = 1.05
+    self.gain_high = 1.05
+    self.damp_low = 1.00
     self.enter = 0.90
     self.exit = 0.65
     self.in_curve = False
@@ -155,7 +192,7 @@ class FordPathAngleGate:
 
     self.model = None
     self.lateral_delay = 0.12
-    self.lane_change = False
+    self.lane_change = True
     self.lc_direction = 0
     # [FORD_LCT_BLENDFUL_20261210] sunnypilot's published lane-centre correction
     # (modelDataV2SP). None means "not available this tick"; see reload() for the
@@ -167,6 +204,7 @@ class FordPathAngleGate:
     self.vlt = 0.0
     self.kappa_pred = 0.0
     self.kappa_blend = 0.0
+    self.kappa = 0.0  # effective curvature target (post single-budget clip), for telemetry/replay
     self.blend_eff = 0.0
     self.dbc_sat = False
     self._unwind_latch = False
@@ -179,6 +217,10 @@ class FordPathAngleGate:
   def reload(self):
     self.mode = int(_read_param("dp_ford_angle_mode", 0, int))
     self.gain = float(np.clip(_read_param("dp_ford_angle_gain", 1.05, float), 0.5, 2.0))
+    # [FORD_DUAL_GAIN_20261216] Both default to the existing single gain, so absent
+    # param files leave the behaviour unchanged.
+    self.gain_low = float(np.clip(_read_param("dp_ford_angle_gain_low", self.gain, float), 0.5, 2.5))
+    self.gain_high = float(np.clip(_read_param("dp_ford_angle_gain_high", self.gain, float), 0.5, 2.5))
     # Defaults mirror the tuned values on the car (0.90 / 0.65 / 8.0 m/s), so losing a
     # single param file cannot silently change the gate. They used to read
     # 1.20 / 0.70 / 11.0 -- i.e. a deleted file moved the enter threshold by 33%.
@@ -189,6 +231,10 @@ class FordPathAngleGate:
     self.vlt_extra_max = float(np.clip(_read_param("dp_ford_angle_vlt", _VLT_T_EXTRA_MAX, float), 0.0, 0.20))
     self.lc_factor = float(np.clip(_read_param("dp_ford_angle_lc", 1.00, float), 0.85, 1.50))
     self.damp = float(np.clip(_read_param("dp_ford_angle_damp", 1.00, float), 0.50, 1.25))
+    # [FORD_DUAL_GAIN_20261216] BluePilot FordHighSpeedDampening_ang equivalent: damps
+    # only the low-curvature gain above 13.5 m/s (highway straight-line stability),
+    # leaving bend authority untouched. 1.0 disables it.
+    self.damp_low = float(np.clip(_read_param("dp_ford_angle_damp_low", 1.00, float), 0.50, 1.25))
     self.humanturn_enable = bool(int(_read_param("dp_ford_angle_humanturn", 1, int)))
     self.unwind_rate = float(np.clip(_read_param("dp_ford_angle_unwind", 0.55, float), 0.10, 1.00))
     self.min_v = float(np.clip(_read_param("dp_ford_angle_min_v", 8.0, float), 0.0, 20.0))
@@ -251,20 +297,24 @@ class FordPathAngleGate:
     self.blendful = blendful if self.lct_blendful_mode > 0 else None
     if lateral_delay is not None:
       try:
-        self.lateral_delay = float(lateral_delay)
-      except (TypeError, ValueError):
+        delay = float(lateral_delay)
+        if math.isfinite(delay):
+          self.lateral_delay = delay
+      except (TypeError, ValueError, OverflowError):
         pass
+    # Only an explicit off state allows closed-loop lane centering. Unknown
+    # states suppress LCT but never imply a direction for lane-change shaping.
+    self.lane_change = True
+    self.lc_direction = 0
     if model is not None:
       try:
-        lcs = int(model.meta.laneChangeState)
-        self.lane_change = lcs in (1, 2, 3)
-        self.lc_direction = int(model.meta.laneChangeDirection) if self.lane_change else 0
-      except Exception:
-        self.lane_change = False
-        self.lc_direction = 0
-    else:
-      self.lane_change = False
-      self.lc_direction = 0
+        lcs = _enum_ordinal(model.meta.laneChangeState)
+        self.lane_change = lcs != 0
+        if lcs in (1, 2, 3):
+          direction = _enum_ordinal(model.meta.laneChangeDirection)
+          self.lc_direction = direction if direction in (1, 2) else 0
+      except (AttributeError, TypeError, ValueError, OverflowError):
+        pass
 
   def _pa_step(self, v):
     return float(np.interp(max(v, 1.0), self._PA_SPEEDS, self._PA_RATES)) * self._PA_MARGIN
@@ -272,12 +322,27 @@ class FordPathAngleGate:
   def _curv_step(self, v):
     return max(self._JERK / (max(v, 1.0) ** 2) / self._FREQ * self._MARGIN, 1e-6)
 
+  def _angle_gain(self, kappa, v):
+    """Path-angle gain for this command (BluePilot bp-7.1 dual gain).
+
+    low curvature uses gain_low (optionally damped above 13.5 m/s by damp_low),
+    high curvature uses gain_high, linear in |kappa| over _GAIN_CURV_BP.
+    With gain_low == gain_high == gain and damp_low == 1.0 this returns gain.
+    """
+    low = self.gain_low
+    if abs(self.damp_low - 1.0) > 1e-6:
+      low *= float(np.interp(v, self._GAIN_V_BP, (1.0, self.damp_low)))
+    if abs(low - self.gain_high) <= 1e-9:
+      return float(low)
+    return float(np.interp(abs(kappa), self._GAIN_CURV_BP, (low, self.gain_high)))
+
   def _step_alpha(self, target, kappa, v):
-    pa_full = abs(kappa) * v * self.gain
+    g = self._angle_gain(kappa, v)
+    pa_full = abs(kappa) * v * g
     cu_full = abs(kappa)
     dk = abs(kappa - self._k_last)
 
-    used_pa = dk * v * self.gain * self.alpha
+    used_pa = dk * v * g * self.alpha
     used_cu = dk * (1.0 - self.alpha)
 
     budget_pa = max(self._pa_step(v) - used_pa, 0.0)
@@ -328,11 +393,17 @@ class FordPathAngleGate:
     k = kappa_plan
     b = float(np.clip(self.blend, 0.0, 1.0))
 
-    _blend_ok = _BP_MODEL_AVAILABLE and self.model is not None \
-        and len(self.model.orientationRate.z) >= 17 and v > 9
+    rates = None
+    if _BP_MODEL_AVAILABLE and self.model is not None and v > 9:
+      try:
+        values = np.asarray(self.model.orientationRate.z, dtype=float)
+        if values.shape == (len(ModelConstants.T_IDXS),) and np.isfinite(values).all():
+          rates = values
+      except (AttributeError, TypeError, ValueError):
+        pass
 
-    if _blend_ok:
-      curvs = np.array(self.model.orientationRate.z) / max(0.01, v)
+    if rates is not None:
+      curvs = rates / v
       t_base = float(np.clip(self.lateral_delay, 0.1, 0.15)) + _DT_MDL
       k_at_base = abs(float(np.interp(t_base, ModelConstants.T_IDXS, curvs)))
       entering = k_at_base > abs(kappa_plan)
@@ -360,12 +431,9 @@ class FordPathAngleGate:
     if abs(self.damp - 1.0) > 1e-6:
       k *= float(np.interp(v, [13.5, 26.82], [1.0, self.damp]))
 
-    if current_curvature is not None and v > 9:
-      kc = float(np.clip(k, current_curvature - CarControllerParams.CURVATURE_ERROR,
-                         current_curvature + CarControllerParams.CURVATURE_ERROR))
-      self.dev_limited = bool(abs(kc - k) > 1e-9)
-      k = kc
-
+    # [FORD_BUDGET_ALIGN_20261216] The deviation clip used to run here, before the trim.
+    # It now runs once in update() after the trim is added, so path + trim share one
+    # current_curvature +/- CURVATURE_ERROR budget (BluePilot bp-7.1 ordering).
     self._k_plan_last = kappa_plan
     self.kappa_blend = k
     return k
@@ -400,6 +468,7 @@ class FordPathAngleGate:
       self.alpha = 0.0
       self.c1 = 0.0
       self.c2 = k_plan
+      self.kappa = 0.0
       self._k_last = k_plan
       self._k_plan_last = k_plan
       self.human_turn.reset()
@@ -417,6 +486,7 @@ class FordPathAngleGate:
       self.alpha = 0.0
       self.c1 = 0.0
       self.c2 = 0.0
+      self.kappa = 0.0
       self._k_last = k_plan
       self._k_plan_last = k_plan
       self.angle_rate_limited = False
@@ -425,15 +495,25 @@ class FordPathAngleGate:
       self._unwind_latch = False
       return 0.0, 0.0
 
-    # ---- Stage A: path shaping (VLT blend / lane-change gain / damping / clip) ----
+    # ---- Stage A: path shaping (VLT blend / lane-change gain / damping), no clip yet ----
     k_path = self._shape_kappa(k_plan, v, current_curvature)
+    if v > 9.0 and current_curvature is not None:
+      k_path_clipped = float(np.clip(k_path, current_curvature - CarControllerParams.CURVATURE_ERROR,
+                                     current_curvature + CarControllerParams.CURVATURE_ERROR))
+    else:
+      k_path_clipped = k_path
+    # telemetry keeps its old meaning: shaped path after the path-only deviation clip
+    self.kappa_blend = k_path_clipped
 
     # ---- Stage B: lane centring (closed-loop lane-line trim) ----
+    # Keep feeding the trim the clipped path (as before) so its lat-accel room check and
+    # internal state are bit-identical to the old code; only the final command below is
+    # re-bounded to the single deviation budget.
     k_trim = self.lane_center_trim.update(
-      k_path, self.model, v, self.enable_lane_positioning,
+      k_path_clipped, self.model, v, self.enable_lane_positioning,
       self.lane_center_offset, self.lane_center_strength,
       bool(lat_active), bool(self.lane_change), _LAT_DT, blendful=self.blendful)
-    lct_delta = k_trim - k_path
+    lct_delta = k_trim - k_path_clipped
 
     # ---- Stage C: in-bend inset (closed loop preferred, open loop fallback) ----
     # [FORD_CURVE_BIAS_20261208] 453-route / 78k-frame world-model scan: the car sits
@@ -443,22 +523,31 @@ class FordPathAngleGate:
     # out while the closed-loop near-field term is running so the two cannot stack.
     inset_delta = self.inset.delta(k_plan, v, self.lane_center_trim.near_active)
 
-    # ---- Stage D: one deviation budget for everything the trim adds ----
-    # The trim used to be added AFTER _shape_kappa's deviation clip, so it bypassed
-    # CURVATURE_ERROR completely and could ask for more tracking error than the path
-    # stage is allowed to. Bound the increment rather than re-clipping the path, so the
-    # path stage stays bit-identical and the trim inherits the same budget.
+    # ---- Stage D: ONE deviation budget for path + trim (BluePilot bp-7.1 ordering) ----
+    # BluePilot adds the lane-centre trim to kappa_cmd BEFORE the deviation clip, so the
+    # whole command is bounded by current_curvature +/- CURVATURE_ERROR. The old code
+    # clipped the path and then clipped the trim increment separately, allowing the total
+    # to leave the band by up to another CURVATURE_ERROR.
     trim_delta = lct_delta + inset_delta
-    if v > 9.0:
-      trim_clipped = float(np.clip(trim_delta, -CarControllerParams.CURVATURE_ERROR,
-                                   CarControllerParams.CURVATURE_ERROR))
-      self.trim_limited = bool(abs(trim_clipped - trim_delta) > 1e-9)
-      trim_delta = trim_clipped
+    kappa_raw = k_path + trim_delta
+    self.dev_limited = False
+    self.trim_limited = False
+    if v > 9.0 and current_curvature is not None:
+      kappa = float(np.clip(kappa_raw, current_curvature - CarControllerParams.CURVATURE_ERROR,
+                            current_curvature + CarControllerParams.CURVATURE_ERROR))
+      self.dev_limited = bool(abs(kappa - kappa_raw) > 1e-9)
+      path_reduction = abs(k_path_clipped - k_path)
+      self.trim_limited = bool(abs(kappa - kappa_raw) > path_reduction + 1e-9)
     else:
-      self.trim_limited = False
-    kappa = k_path + trim_delta
+      kappa = kappa_raw
+    self.kappa = kappa
 
-    lat_accel = abs(kappa) * v * v
+    # [FORD_BUDGET_ALIGN_20261216] The in-curve gate keeps seeing the old pre-alignment
+    # demand (clipped path + clipped trim increment), so switching to path-angle is not
+    # altered by the single-budget clip on the actuator command.
+    trim_legacy = float(np.clip(trim_delta, -CarControllerParams.CURVATURE_ERROR,
+                                CarControllerParams.CURVATURE_ERROR))
+    lat_accel = abs(k_path_clipped + trim_legacy) * v * v
 
     if self.mode <= 0:
       self.in_curve = False
@@ -490,11 +579,11 @@ class FordPathAngleGate:
       # 原实现直接 c1=0.0，高速残余 path angle 会瞬间跳变引起弹回。
       self.c1 = self._move(self.c1, 0.0, min(self._pa_step(v), self.unwind_rate / self._FREQ))
       if self.mode >= 2:
-        # P3: below min_v relax c2 toward zero instead of tracking planner
-        # curvature. At launch alpha=0 and a_target=0, so this branch is taken;
-        # residual curvature_cmd combined with low-speed vehicle-model angle
-        # distortion produced a rightward pull on startup.
-        if v < self.min_v:
+        # P3: at launch relax c2 toward zero instead of tracking planner
+        # curvature: residual curvature_cmd combined with low-speed vehicle-model
+        # angle distortion produced a rightward pull on startup.  Only the launch
+        # needs that (see _LCT_ZERO_V), not everything below the path-angle min_v.
+        if v < _LCT_ZERO_V:
           self.c2 = self._move(self.c2, 0.0, self._curv_step(v))
         else:
           # Straight-line path: VLT is a bend-only feature by design, so c2 tracks the
@@ -507,7 +596,29 @@ class FordPathAngleGate:
           delta = inset_delta
           if self.lct_straight and self.enable_lane_positioning:
             delta = trim_delta
-          c2_tgt = k_plan + float(np.clip(delta, -_LCT_STRAIGHT_CLIP, _LCT_STRAIGHT_CLIP))
+          clip_lim = float(np.clip(max(_LCT_STRAIGHT_CLIP, _STRAIGHT_LATACC / max(v * v, 1.0)),
+                                   _LCT_STRAIGHT_CLIP, _STRAIGHT_CLIP_MAX))
+          delta_clipped = float(np.clip(delta, -clip_lim, clip_lim))
+          # [LOWSPEED_LAUNCH_20261218] _LCT_ZERO_V is now 0 so the launch no longer
+          # dumps c2 to zero abruptly. Scale the straight-branch target by v/3 so
+          # standstill still relaxes to zero (no launch right-pull from VM angle
+          # distortion) while 0-3 m/s blends the trim in smoothly.
+          low_blend = float(np.clip(max(float(v_ego), 0.0) / 3.0, 0.0, 1.0))
+          c2_raw = low_blend * (k_plan + delta_clipped)
+          # [FORD_BUDGET_ALIGN_20261216] Same single deviation budget as the in-curve
+          # branch: this path feeds c2 straight to CAN without the alpha scaling, so it
+          # must still stay inside current_curvature +/- CURVATURE_ERROR.
+          if v > 9.0 and current_curvature is not None:
+            c2_tgt = float(np.clip(c2_raw, current_curvature - CarControllerParams.CURVATURE_ERROR,
+                                   current_curvature + CarControllerParams.CURVATURE_ERROR))
+            self.dev_limited = bool(abs(c2_tgt - c2_raw) > 1e-9)
+            self.trim_limited = bool(abs(delta_clipped - delta) > 1e-9 or
+                                     (self.dev_limited and abs(delta_clipped) > 1e-9))
+          else:
+            c2_tgt = c2_raw
+            self.dev_limited = False
+            self.trim_limited = bool(abs(delta_clipped - delta) > 1e-9)
+          self.kappa = c2_tgt
           self.c2 = self._move(self.c2, c2_tgt, self._curv_step(v))
       else:
         self.c2 = kappa
@@ -518,7 +629,8 @@ class FordPathAngleGate:
 
     a = self._step_alpha(a_target, kappa, v)
 
-    c1_t = float(np.clip(a * (-kappa * v * self.gain), -self._PA_MAX, self._PA_MAX))
+    g = self._angle_gain(kappa, v)
+    c1_t = float(np.clip(a * (-kappa * v * g), -self._PA_MAX, self._PA_MAX))
     c2_t = (1.0 - a) * kappa
 
     # 回转限速：锁存期间限制 |c1| 每步回落幅度，覆盖整个回正过程。
@@ -577,30 +689,39 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         self.sm = None
 
   def _inject_model_context(self):
-    if self.sm is None:
+    gate = self.path_angle_gate
+    sm = self.sm
+    if sm is None:
+      gate.set_context(None, None, None)
       return
     try:
-      self.sm.update(0)
-      model = self.sm['modelV2'] if self.sm.alive['modelV2'] else None
-      delay = None
-      if self.sm.alive['lateralDelay']:
-        delay = float(self.sm['lateralDelay'].lateralDelay)
-      # [FORD_LCT_BLENDFUL_20261210] modeld publishes the lane-centre correction it
-      # already built from the raw model tensors.  Subscribe instead of rebuilding:
-      # the local estimator needs the four lane lines, which modelV2 only carries at
-      # 20 Hz and often at low probability, while blendful has the full-rate tensors.
-      # The published value is a DELTA curvature (modeld does `desired += ...`),
-      # so modelCurvature is the input echo and must not be subtracted from it.
-      blendful = None
-      if self.lct_blendful_mode > 0 and self.sm.alive['modelDataV2SP']:
-        mdv2sp = self.sm['modelDataV2SP']
+      sm.update(0)
+      model = sm['modelV2'] if sm.alive['modelV2'] and sm.valid['modelV2'] else None
+    except Exception:
+      gate.set_context(None, None, None)
+      return
+
+    # Optional topics must not invalidate the primary model/its lane-change state.
+    delay = None
+    try:
+      if sm.alive['lateralDelay'] and sm.valid['lateralDelay']:
+        delay = sm['lateralDelay'].lateralDelay
+    except (AttributeError, KeyError, TypeError, ValueError):
+      pass
+
+    blendful = None
+    try:
+      if model is not None and gate.lct_blendful_mode > 0 and sm.alive['modelDataV2SP'] and sm.valid['modelDataV2SP']:
+        mdv2sp = sm['modelDataV2SP']
+        # This is already a curvature delta, not the source model curvature.
         k_delta = float(mdv2sp.blendfulCurvature)
         trust = float(mdv2sp.blendfulTrust)
-        if np.isfinite(k_delta) and np.isfinite(trust):
+        if math.isfinite(k_delta) and math.isfinite(trust):
           blendful = (k_delta, trust)
-      self.path_angle_gate.set_context(model, delay, blendful)
-    except Exception:
-      self.path_angle_gate.set_context(None, None, None)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+      pass
+
+    gate.set_context(model, delay, blendful)
 
   def update(self, CC, CC_SP, CS, now_nanos):
     can_sends = []
