@@ -570,6 +570,15 @@ class ModelState(ModelStateBase):
 _EGPU_LINK_DEAD = ('libusb', 'no pcie', 'No interface for AMD', 'Operation timed out',
                    'failed with -', 'did not enumerate', 'egpu link dead')
 _EGPU_RETRY_GAP_S = 3.0
+# [EGPU_RECOVERY_BUDGET_20261218] reset_egpu() is a pile of register reads over the USB link:
+# on a dead link it blocks 66-76 s (two or more 30 s libusb bulk timeouts), and even a reset
+# that works took 15.9 s on 2026-12-17, before the ~6 s reload. The loader thread must only
+# start that recovery while enough of the load budget is left to finish it; otherwise it would
+# run long after the main thread had already given up and started the small model -- on
+# 2026-12-18 10:16/10:21/10:33/10:38 the -7 landed right at the 20/30 s deadline, the loader
+# entered reset_egpu() just before the main thread could set `abandoned`, and the blocking
+# reset ran 66-76 s into the drive (frame drops 0.5-0.9%, exec spikes 0.65 s).
+_EGPU_RECOVERY_BUDGET_S = 22.0
 
 
 def _egpu_link_dead(err: BaseException | None) -> bool:
@@ -683,7 +692,7 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
     timeout = _LATCHED_LOAD_TIMEOUT_S
   slot: dict = {"model": None, "err": None, "done": threading.Event(), "abandoned": threading.Event()}
 
-  def _load() -> None:
+  def _load(deadline: float) -> None:
     st = time.monotonic()
     m = None
     try:
@@ -723,6 +732,15 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
           # thread that actually sees the late error must honour the same rule.
           if slot["abandoned"].is_set():
             raise
+          # [EGPU_RECOVERY_BUDGET_20261218] The -7 from a stalled warmup lands right at the
+          # deadline, so the main thread has not set `abandoned` yet when it arrives. Do not
+          # start a reset that cannot finish inside the budget: it would block 66-76 s on the
+          # dead link while the car is already driving on the small model.
+          if deadline - time.monotonic() < _EGPU_RECOVERY_BUDGET_S:
+            cloudlog.warning(f"egpu: sticky timeout after {time.monotonic() - st:.1f}s with "
+                             f"{deadline - time.monotonic():.1f}s of load budget left; skipping "
+                             f"in-process reset/re-enum, recovery left to the next ignition")
+            raise
           if reset_egpu():
             _egpu_diag("load_reset", err=repr(e), elapsed=round(time.monotonic() - st, 1))
             if slot["abandoned"].is_set():
@@ -742,6 +760,10 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
           # the controller re-discover the port is the only move that can put it back, and the
           # load only ever happens at ignition with the car parked, so blocking here is safe.
           if slot["abandoned"].is_set():
+            raise
+          # [EGPU_RECOVERY_BUDGET_20261218] Same rule for the re-enumerate path: the root helper
+          # can take 12-28 s and the reload another ~6 s, so it needs the same budget.
+          if deadline - time.monotonic() < _EGPU_RECOVERY_BUDGET_S:
             raise
           _egpu_diag("load_reenum", err=repr(e), elapsed=round(time.monotonic() - st, 1))
           cloudlog.error(f"egpu: reset failed after {time.monotonic() - st:.1f}s ({e!r}); "
@@ -785,11 +807,16 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
     slot["model"], slot["err"] = None, None
     slot["done"].clear()
     slot["abandoned"].clear()
-    threading.Thread(target=_load, daemon=True).start()
+    threading.Thread(target=_load, args=(deadline,), daemon=True).start()
     # Return as soon as the loader reports a result. The old code joined for the full timeout,
     # which on a dead link meant waiting out a thread stuck in tinygrad's teardown.
     while not slot["done"].is_set() and time.monotonic() < deadline:
       time.sleep(0.05)
+    # [EGPU_RECOVERY_BUDGET_20261218] Mark the loader abandoned the moment the deadline expires,
+    # before the caller does any logging/diag/marker work: that work was the window in which a
+    # late -7 used to see `abandoned` still clear and start reset_egpu().
+    if not slot["done"].is_set():
+      slot["abandoned"].set()
     return slot["model"], slot["err"], slot["done"].is_set()
 
   st = time.monotonic()
