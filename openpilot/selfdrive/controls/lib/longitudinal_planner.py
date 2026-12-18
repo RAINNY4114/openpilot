@@ -24,6 +24,14 @@ A_CRUISE_MIN = -1.2
 A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
+# e2e candidate gating: when cruising below the set speed with no lead, no
+# curve and not at low speed, a mildly negative model accel must not hold back
+# the cruise law from accelerating. Real braking demands still pass through.
+E2E_LOW_SPEED_TH = 8.33       # m/s, keep full e2e authority below ~30 km/h
+E2E_SPEED_DEADBAND = 0.5      # m/s, below-setpoint deadband
+E2E_CURVE_OFFSET_TH = 0.01    # m/s^2, curve slowdown offset active
+E2E_STRONG_BRAKE_TH = -1.0    # m/s^2, keep e2e braking demands at or below this
+
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN):
   target_accel = np.clip(v_cruise - v_ego, a_min, ACCEL_MAX)
@@ -122,9 +130,17 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
 
+    has_lead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
+    in_curve = abs(curve_offset) > E2E_CURVE_OFFSET_TH
+    below_setpoint = self.v_desired_filter.x < v_cruise - E2E_SPEED_DEADBAND
+    low_speed = self.v_desired_filter.x < E2E_LOW_SPEED_TH
+    e2e_active = (has_lead or in_curve or low_speed or not below_setpoint or
+                  output_should_stop_e2e or output_a_target_e2e < E2E_STRONG_BRAKE_TH)
+
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
-                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
-                  (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
+                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
+    if e2e_active:
+      candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)

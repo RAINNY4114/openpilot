@@ -36,6 +36,11 @@ V_EGO_STATIONARY = 4.   # no stationary object flag below this speed
 
 RADAR_TO_CAMERA = 1.52  # RADAR is ~ 1.5m ahead from center of mesh frame
 
+# radar-vision lead matching hard gates
+MAX_MATCH_YREL = 2.0          # m, reject tracks outside the ego lane
+MIN_MATCH_PROB = 0.01         # minimum fused vision-radar match probability
+MAX_MATCH_VEL_DIFF = 10.0     # m/s, absolute speed consistency tolerance
+
 
 class KalmanParams:
   def __init__(self, dt: float):
@@ -109,7 +114,8 @@ class Track:
   def potential_low_speed_lead(self, v_ego: float):
     # stop for stuff in front of you and low speed, even without model confirmation
     # Radar points closer than 0.75, are almost always glitches on toyota radars
-    return abs(self.yRel) < 1.0 and (v_ego < V_EGO_STATIONARY) and (0.75 < self.dRel < 25)
+    # Reject tracks with an implausible negative ground speed (e.g. frozen ghosts)
+    return abs(self.yRel) < 1.0 and (v_ego < V_EGO_STATIONARY) and (0.75 < self.dRel < 25) and self.vLead > -1.0
 
   def __str__(self):
     ret = f"x: {self.dRel:4.1f}  y: {self.yRel:4.1f}  v: {self.vRel:4.1f}  a: {self.aLeadK:4.1f}"
@@ -133,12 +139,23 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks
     return prob_d * prob_y * prob_v
 
   track = max(tracks.values(), key=prob)
+  match_prob = prob(track)
+
+  # Hard gates: a track far outside the ego lane or with a poor fused match
+  # probability must not become leadOne (roadside objects/ghosts used to match
+  # vision leads and cause phantom hard braking).
+  y_sane = abs(track.yRel) <= MAX_MATCH_YREL
+  prob_sane = match_prob >= MIN_MATCH_PROB
 
   # if no 'sane' match is found return -1
   # stationary radar points can be false positives
   dist_sane = abs(track.dRel - offset_vision_dist) < max([(offset_vision_dist)*.25, 5.0])
-  vel_sane = (abs(track.vRel + v_ego - lead.v[0]) < 10) or (v_ego + track.vRel > 3)
-  if dist_sane and vel_sane:
+  # lead.v[0] is absolute lead speed; convert it to relative speed before
+  # comparing with the radar track's relative speed. The old
+  # `or (v_ego + track.vRel > 3)` let any moving track pass regardless of
+  # velocity agreement and has been removed.
+  vel_sane = abs(track.vRel - (lead.v[0] - v_ego)) < MAX_MATCH_VEL_DIFF
+  if y_sane and prob_sane and dist_sane and vel_sane:
     return track
   else:
     return None

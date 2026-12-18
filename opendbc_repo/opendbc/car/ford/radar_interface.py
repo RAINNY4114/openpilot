@@ -66,6 +66,12 @@ DELPHI_MRR_MIN_LONG_RANGE_DIST = 30
 
 DELPHI_MRR_CLUSTER_THRESHOLD = 5
 
+# Point-level clutter filter: near-range stationary points well outside the
+# ego lane are roadside objects, not lead vehicles.
+DELPHI_MRR_STATIONARY_FILTER_DIST = 15.0
+DELPHI_MRR_STATIONARY_FILTER_YREL = 2.0
+DELPHI_MRR_STATIONARY_SPEED_TOL = 1.5
+
 """
 MR76 physical connection:
 
@@ -632,6 +638,13 @@ class RadarInterface(RadarInterfaceBase):
     ):
       return None
 
+    # Messages received since the previous trigger belong to this radar
+    # cycle. Snapshot before clearing so the MRR update can tell fresh
+    # detection frames from stale CANParser cache entries.
+    updated_messages = set(
+      self.updated_messages
+    )
+
     self.updated_messages.clear()
 
     ret = structs.RadarData()
@@ -653,7 +666,8 @@ class RadarInterface(RadarInterfaceBase):
 
       updated = (
         self._update_delphi_mrr(
-          ret
+          ret,
+          updated_messages,
         )
       )
 
@@ -1331,6 +1345,7 @@ class RadarInterface(RadarInterfaceBase):
   def _update_delphi_mrr(
     self,
     ret: structs.RadarData,
+    updated_messages: set[int],
   ):
 
     headerScanIndex = int(
@@ -1429,6 +1444,18 @@ class RadarInterface(RadarInterfaceBase):
       DELPHI_MRR_RADAR_MSG_COUNT + 1,
     ):
 
+      # Only accept detection frames received in this radar cycle. Reading
+      # stale CANParser values lets a frozen detection (same 2-bit scan
+      # index) look like a live object for tens of seconds.
+      detection_addr = (
+        DELPHI_MRR_RADAR_START_ADDR
+        + ii
+        - 1
+      )
+
+      if detection_addr not in updated_messages:
+        continue
+
       msg = self.rcp.vl[
         f"MRR_Detection_{ii:03d}"
       ]
@@ -1481,6 +1508,25 @@ class RadarInterface(RadarInterfaceBase):
         -sin(azimuth)
         * dist
       )
+
+      # Drop close-range stationary clutter outside the ego lane.
+      # Range rate is relative; a world-stationary object has
+      # distRate ~= -v_ego.
+      ego_v = (
+        self.v_ego
+        if self.v_ego is not None
+        else 0.0
+      )
+
+      if (
+        dRel
+        < DELPHI_MRR_STATIONARY_FILTER_DIST
+        and abs(yRel)
+        > DELPHI_MRR_STATIONARY_FILTER_YREL
+        and abs(distRate + ego_v)
+        < DELPHI_MRR_STATIONARY_SPEED_TOL
+      ):
+        continue
 
       self.points.append([
         dRel,
