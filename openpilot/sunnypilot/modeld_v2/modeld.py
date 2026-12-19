@@ -578,7 +578,13 @@ _EGPU_RETRY_GAP_S = 3.0
 # 2026-12-18 10:16/10:21/10:33/10:38 the -7 landed right at the 20/30 s deadline, the loader
 # entered reset_egpu() just before the main thread could set `abandoned`, and the blocking
 # reset ran 66-76 s into the drive (frame drops 0.5-0.9%, exec spikes 0.65 s).
-_EGPU_RECOVERY_BUDGET_S = 22.0
+_EGPU_RECOVERY_BUDGET_S = 24.0
+# [EGPU_EARLY_RECOVER_20261219] After the dock firmware upgrade a sticky -7 lands 8.5 s into
+# the load (warmup copyout), while a latched boot is bounded to 20 s and a normal one to 30 s:
+# both leave less than reset (~16 s) + reload (~6 s). If the error arrives this early the
+# loader extends the shared deadline to fit one recovery instead of falling back just before
+# the retry would finish; a late error is still skipped so recovery never runs into the drive.
+_EGPU_EARLY_RECOVERY_S = 12.0
 
 
 def _egpu_link_dead(err: BaseException | None) -> bool:
@@ -690,9 +696,10 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
                      f"{_LATCHED_LOAD_TIMEOUT_S:.0f}s instead of {timeout:.0f}s")
     _egpu_diag("latched_bounded", timeout=_LATCHED_LOAD_TIMEOUT_S)
     timeout = _LATCHED_LOAD_TIMEOUT_S
-  slot: dict = {"model": None, "err": None, "done": threading.Event(), "abandoned": threading.Event()}
+  slot: dict = {"model": None, "err": None, "done": threading.Event(), "abandoned": threading.Event(),
+                "deadline": 0.0}
 
-  def _load(deadline: float) -> None:
+  def _load(_deadline: float) -> None:
     st = time.monotonic()
     m = None
     try:
@@ -736,11 +743,22 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
           # deadline, so the main thread has not set `abandoned` yet when it arrives. Do not
           # start a reset that cannot finish inside the budget: it would block 66-76 s on the
           # dead link while the car is already driving on the small model.
-          if deadline - time.monotonic() < _EGPU_RECOVERY_BUDGET_S:
-            cloudlog.warning(f"egpu: sticky timeout after {time.monotonic() - st:.1f}s with "
-                             f"{deadline - time.monotonic():.1f}s of load budget left; skipping "
-                             f"in-process reset/re-enum, recovery left to the next ignition")
-            raise
+          now = time.monotonic()
+          if slot["deadline"] - now < _EGPU_RECOVERY_BUDGET_S:
+            if now - st >= _EGPU_EARLY_RECOVERY_S:
+              cloudlog.warning(f"egpu: sticky timeout after {now - st:.1f}s with "
+                               f"{slot['deadline'] - now:.1f}s of load budget left; skipping "
+                               f"in-process reset/re-enum, recovery left to the next ignition")
+              raise
+            # [EGPU_EARLY_RECOVER_20261219] An early sticky timeout leaves a healthy, still
+            # enumerated card; extend the deadline once so reset + reload can finish.
+            new_deadline = now + _EGPU_RECOVERY_BUDGET_S
+            if new_deadline > slot["deadline"]:
+              cloudlog.warning(f"egpu: sticky timeout after {now - st:.1f}s; extending the load "
+                               f"deadline by {new_deadline - slot['deadline']:.1f}s for reset and reload")
+              _egpu_diag("load_extend", elapsed=round(now - st, 1),
+                         added=round(new_deadline - slot["deadline"], 1))
+              slot["deadline"] = new_deadline
           if reset_egpu():
             _egpu_diag("load_reset", err=repr(e), elapsed=round(time.monotonic() - st, 1))
             if slot["abandoned"].is_set():
@@ -763,7 +781,7 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
             raise
           # [EGPU_RECOVERY_BUDGET_20261218] Same rule for the re-enumerate path: the root helper
           # can take 12-28 s and the reload another ~6 s, so it needs the same budget.
-          if deadline - time.monotonic() < _EGPU_RECOVERY_BUDGET_S:
+          if slot["deadline"] - time.monotonic() < _EGPU_RECOVERY_BUDGET_S:
             raise
           _egpu_diag("load_reenum", err=repr(e), elapsed=round(time.monotonic() - st, 1))
           cloudlog.error(f"egpu: reset failed after {time.monotonic() - st:.1f}s ({e!r}); "
@@ -807,10 +825,11 @@ def load_big_model(cam_w: int, cam_h: int, timeout: float = BIG_MODEL_TIMEOUT, a
     slot["model"], slot["err"] = None, None
     slot["done"].clear()
     slot["abandoned"].clear()
+    slot["deadline"] = deadline
     threading.Thread(target=_load, args=(deadline,), daemon=True).start()
     # Return as soon as the loader reports a result. The old code joined for the full timeout,
     # which on a dead link meant waiting out a thread stuck in tinygrad's teardown.
-    while not slot["done"].is_set() and time.monotonic() < deadline:
+    while not slot["done"].is_set() and time.monotonic() < slot["deadline"]:
       time.sleep(0.05)
     # [EGPU_RECOVERY_BUDGET_20261218] Mark the loader abandoned the moment the deadline expires,
     # before the caller does any logging/diag/marker work: that work was the window in which a

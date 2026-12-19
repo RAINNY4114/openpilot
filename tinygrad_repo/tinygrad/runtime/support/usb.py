@@ -247,9 +247,19 @@ def usb_stack(dt:DType, *vals:UOp|int) -> UOp:
   return (r:=UOp.placeholder((len(vals) or 1,), dt, addrspace=AddrSpace.REG)).after(*[r.index(i).store(UOp.const(v, dt)) for i, v in enumerate(vals)])
 
 def usb_fail(link:UOp, code:UOp) -> UOp: return link.index(UOp.const(5).valid(link.after(code).index(5).load().eq(0))).store(code.cast(dtypes.uint64))
-def usb_ctrl(link:UOp, rtype:int, req:int, val:UOp|int, idx:UOp|int, data:UOp, n:UOp|int, timeout:int=1000) -> UOp:
+# [EGPU_USB_TIMEOUT_20261219] After the 2026-12-18 dock firmware upgrade the first big copyout
+# after warmup occasionally outlives libusb's 1 s default: 4 of 7 ignitions failed with
+# `AMD failed with -7` exactly 8.5 s after load_start while the link was enumerated at 5 Gbps
+# with zero link errors. Copyin transfers already get 10 s via the submit-transfer timeout, so
+# give the synchronous control/bulk paths matching room instead of latching a sticky -7 on a
+# slow transfer.
+_USB_CTRL_TIMEOUT_MS = 3000
+_USB_BULK_TIMEOUT_MS = 5000
+_USB_COPYOUT_TIMEOUT_MS = 10000
+_USB_DRAIN_MS = 5000
+def usb_ctrl(link:UOp, rtype:int, req:int, val:UOp|int, idx:UOp|int, data:UOp, n:UOp|int, timeout:int=_USB_CTRL_TIMEOUT_MS) -> UOp:
   return usb_fail(link, ccall(libusb.libusb_control_transfer, link.index(0).load(), rtype, req, val, idx, data, n, timeout).minimum(0))
-def usb_bulk(link:UOp, ep:int, data:UOp, n:UOp|int, timeout:int=1000) -> UOp: # shorter transfer fails
+def usb_bulk(link:UOp, ep:int, data:UOp, n:UOp|int, timeout:int=_USB_BULK_TIMEOUT_MS) -> UOp: # shorter transfer fails
   rc = ccall(libusb.libusb_bulk_transfer, link.index(0).load(), ep, data, n, (got:=usb_stack(dtypes.int32, 0)).index(0), timeout)
   return usb_fail(link, rc.minimum(0).minimum(-got.after(rc).index(0).load().ne(n).cast(dtypes.int)))
 
@@ -329,7 +339,7 @@ def usb_drain(link:UOp, fence:UOp, need:UOp) -> UOp: # fence == need - 1 or need
   loop, slot = UOp.range(UOp(Ops.NOOP).after(link, start:=get_time_ms(link)), next(UOp.unique_num), dtype=dtypes.void), usb_stack(dtypes.uint32, 0)
   read = usb_ctrl(link.after(loop), 0xC0, 0xE4, fence, 0, slot.index(0), 1)
   def behind(dep:UOp) -> UOp: return ((need - slot.after(dep).index(0).load().cast(dtypes.uint64)) & 0xff) > 1
-  done = read.backedge(loop, link.after(read).index(5).load().eq(0) & behind(read) & (get_time_ms(read) - start < 1000))
+  done = read.backedge(loop, link.after(read).index(5).load().eq(0) & behind(read) & (get_time_ms(read) - start < _USB_DRAIN_MS))
   return usb_fail(link.after(done), behind(done).cast(dtypes.int) * libusb.LIBUSB_ERROR_TIMEOUT).sink()
 
 @uopfunc
@@ -364,7 +374,7 @@ def usb_recv(link:UOp, table:UOp, i:UOp, run:UOp, go:UOp, stage:UOp) -> UOp: # c
   # arm, let the gpu copy, receive
   armed = usb_ctrl(link, 0x40, 0xF2, (wire // 512) | 0x8000, (wire + SLOT - 1) // SLOT << 8, UOp.const(0, dtypes.uint64), 0)
   released = usb_poke(link.after(armed), go, (i + run + 1).cast(dtypes.uint32))
-  received = usb_bulk(link.after(released), 0x81, stage.index(0), wire)
+  received = usb_bulk(link.after(released), 0x81, stage.index(0), wire, timeout=_USB_COPYOUT_TIMEOUT_MS)
   lower = ccall(libc.memcpy, addr, stage.after(received).index(0), first.cast(dtypes.uint64))
   return ccall(libc.memcpy, addr + CHUNK, stage.after(lower).index(HALF), second.cast(dtypes.uint64)).sink()
 
