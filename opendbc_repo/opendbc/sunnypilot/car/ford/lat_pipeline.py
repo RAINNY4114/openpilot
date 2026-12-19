@@ -67,7 +67,7 @@ VLT_GATE_BP = (0.0050, 0.0200)     # |k_plan|  -> VLT hands back (1 = hand back)
 
 _CURVE_BIAS_KREF = 0.0008          # |k| at which the open-loop inset is full
 CLOSED_LOOP_YIELD = 0.85           # open-loop authority left while closed loop runs
-_MIN_V_MS = 9.0                    # below this no lateral correction is trusted
+_MIN_V_MS = 5.0                    # [FORD_INSET_MINV_20261219] was 9.0; unlock city-bend inset (v>18 km/h)
 
 
 class BendState:

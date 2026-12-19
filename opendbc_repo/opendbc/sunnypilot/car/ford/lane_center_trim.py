@@ -190,6 +190,10 @@ class LaneCenterTrim:
     self._lane_width = 3.2         # conservative default, learned when both lines are good
     # authority of the near-field (x=0) position term; 0 reproduces the old behaviour
     self.near_gain = 0.0
+    # [FORD_LCT_TRUSTFLOOR_20261219] minimum authority on valid lane-line frames.
+    # 0.0 keeps the old trust-only law; >0 stops the noisy model lane-line std
+    # (0.45-0.55 m on local roads) from scaling the trim ask down to ~40%.
+    self.trust_floor = 0.0
     # BluePilot enable_lane_full_mode_ang: True = lane-line centering + offset;
     # False = keep only the in-lane offset on the model path.
     self.full_mode = True
@@ -304,7 +308,7 @@ class LaneCenterTrim:
 
     g = self._bend.g_boost
     base_trust = self._trust if self._src_trust is None else self._src_trust
-    trust_eff = max(base_trust, _CURVE_TRUST_FLOOR * g)
+    trust_eff = max(base_trust, _CURVE_TRUST_FLOOR * g, self.trust_floor)
     authority = float(np.clip(gain, 0.0, 1.0)) * speed_factor * trust_eff
     target = float(np.clip(raw, -_MAX_RAW_CORRECTION, _MAX_RAW_CORRECTION)) * authority
 
