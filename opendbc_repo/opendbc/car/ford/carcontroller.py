@@ -250,6 +250,9 @@ class FordPathAngleGate:
     # LaneCenterTrim. 0 keeps the old far-lookahead-only behaviour, 0.5 lets the closed
     # loop see a steady in-bend offset that the far term is blind to.
     self.lane_center_trim.near_gain = float(np.clip(_read_param("dp_lct_near", 0.0, float), 0.0, 1.5))
+    # [FORD_LCT_TRUSTFLOOR_20261219] authority floor on valid lane-line frames; 0 keeps
+    # the old trust-only behaviour. See lane_center_trim.py update().
+    self.lane_center_trim.trust_floor = float(np.clip(_read_param("dp_lct_trust_floor", 0.0, float), 0.0, 1.0))
     # [FORD_LAT_INTEGRATION_20261210] seconds-based trim response. These were per-tick
     # constants (0.4 s tau / 0.004 1/m/s roc) evaluated with a 0.01 s tick while the
     # real tick is 0.05 s, so both were 5x slower than intended and the trim could not
