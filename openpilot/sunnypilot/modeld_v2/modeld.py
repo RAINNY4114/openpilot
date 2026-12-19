@@ -49,6 +49,7 @@ from openpilot.selfdrive.controls.lib.road_game_enhance import RoadGameEnhance
 from openpilot.selfdrive.controls.lib.ao_aa_bridge import AoAaBridge
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
+from openpilot.selfdrive.modeld.egpu_telemetry import param_write_direct
 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
@@ -1091,6 +1092,9 @@ def main(demo=False):
   big_start = time.monotonic()
   slow_frames = 0
   slow_log_at = 0.0
+  # last (power, temp) mirrored into dp_egpu_power / dp_egpu_temp, so the sidebar's line keeps
+  # working without a second reader on the link
+  egpu_param_last: tuple[int, int] | None = None
   # setup filter to track dropped frames
   frame_dropped_filter = FirstOrderFilter(0., 10., 1. / model.constants.MODEL_FREQ)
   frame_id = 0
@@ -1284,6 +1288,19 @@ def main(demo=False):
           slow_log_at = mt2
           cloudlog.warning(f"egpu: slow inference {model_execution_time * 1000:.0f} ms "
                            f"(frame {big_frames}, {slow_frames} slow so far)")
+      # [EGPU_ALIGN_20261213] Mirror the numbers ChestnutGpuState just read into the two files the
+      # sidebar reads. It refreshes its own metrics once every 100 sends (~25 s), so this writes at
+      # most that often and only when a rounded value moved: no USB traffic, no flash churn.
+      _m = chestnut_state.metrics if chestnut_state is not None else None
+      if _m:
+        try:
+          _val = (int(round(_m['powerDrawW'])), int(round(_m['tempC'])))
+          if _val != egpu_param_last:
+            egpu_param_last = _val
+            param_write_direct("dp_egpu_power", _val[0])
+            param_write_direct("dp_egpu_temp", _val[1])
+        except (KeyError, TypeError, ValueError):
+          pass
     if model_output is not None:
       modelv2_send = messaging.new_message('modelV2')
       drivingdata_send = messaging.new_message('drivingModelData')
