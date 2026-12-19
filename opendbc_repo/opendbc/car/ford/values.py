@@ -17,7 +17,9 @@ class CarControllerParams:
   LKA_STEP = 3          # Lane_Assist_Data1, 33Hz
   ACC_CONTROL_STEP = 2  # ACCDATA, 50Hz
   LKAS_UI_STEP = 100    # IPMA_Data, 1Hz
-  ACC_UI_STEP = 20      # ACCDATA_3, 5Hz
+  ACC_UI_STEP = 20      # ACCDATA_3, 5Hz (also paces the TJA toggle button press)
+  ACC_UI_FAST_STEP = 2  # ACCDATA_3, 50Hz: keeps our copy the freshest on the bus so the
+                        # IPMA's stale "FCW unavailable" frame is overwritten within 20ms
   BUTTONS_STEP = 5      # Steering_Data_FD1, 10Hz, but send twice as fast
 
   STEER_DRIVER_ALLOWANCE = 1.0  # Driver intervention threshold, Nm
@@ -56,6 +58,12 @@ class RADAR:
   DELPHI_ESR = 'ford_fusion_2018_adas'
   DELPHI_MRR = 'FORD_CADS'
 
+  # Smartmicro MR76 auxiliary radar.
+  #
+  # This is NOT a DBC filename.
+  # RadarInterface handles MR76 directly from raw CAN frames.
+  MR76 = 'MR76'
+
 
 class Footnote(Enum):
   FOCUS = CarFootnote(
@@ -83,7 +91,7 @@ class FordCarDocs(CarDocs):
 
 
 @dataclass
-class FordPlatformConfig(PlatformConfig[FordCarDocs]):
+class FordPlatformConfig(PlatformConfig):
   dbc_dict: DbcDict = field(default_factory=lambda: {
     Bus.pt: 'ford_lincoln_base_pt',
     Bus.radar: RADAR.DELPHI_MRR,
@@ -144,6 +152,10 @@ class CAR(Platforms):
       FordCarDocs("Ford Explorer 2020-24", hybrid=True),  # Hybrid: Limited and Platinum only
       FordCarDocs("Lincoln Aviator 2020-24", "Co-Pilot360 Plus", plug_in_hybrid=True),  # Hybrid: Grand Touring only
     ],
+    CarSpecs(wheelbase=3.025, steerRatio=16.8),
+  )
+  LINCOLN_NAUTILUS = FordPlatformConfig(
+    [FordCarDocs("Lincoln Nautilus 2018-21", "Adaptive Cruise Control with Lane Centering")],
     CarSpecs(wheelbase=3.025, steerRatio=16.8),
   )
   FORD_EXPEDITION_MK4 = FordCANFDPlatformConfig(
