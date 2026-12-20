@@ -105,7 +105,7 @@ class BendState:
     self.g_vlt = 1.0
 
   @staticmethod
-  def model_curvature(model, v_ego: float, t_s: float = _MODEL_T_S) -> float:
+  def model_curvature(model, v_ego: float, t_s: float = _MODEL_T_S, action_curvature=None) -> float:
     """|curvature| the world model predicts t_s ahead, 0.0 if unavailable.
 
     [FORD_BEND_ACTION_20261220] The plan-path orientationRate alone badly
@@ -114,9 +114,24 @@ class BendState:
     which kept g_inset/g_boost/curve_model shut.  Use the larger of the plan
     prediction and the model action demand, so bend gates follow what the
     model actually asks the car to do.
+
+    [DP_CURVE_LEAD_20261220] `action_curvature` lets the caller pass the
+    pre-blendful model curvature published in modelDataV2SP.modelCurvature.
+    On this device modeld adds blendful's lane-centre delta into
+    modelV2.action.desiredCurvature, and that lane-centring term must not be
+    mistaken for road curvature by the bend gates; when None we fall back to
+    model.action.desiredCurvature for stand-alone callers/replays.
     """
+    k_act = 0.0
+    if action_curvature is not None:
+      try:
+        k_act = abs(float(action_curvature))
+      except (TypeError, ValueError):
+        k_act = 0.0
+      if not np.isfinite(k_act):
+        k_act = 0.0
     if model is None:
-      return 0.0
+      return k_act
     k_pred = 0.0
     if _T_IDXS is not None:
       try:
@@ -125,13 +140,13 @@ class BendState:
           k_pred = abs(float(np.interp(t_s, _T_IDXS, rates))) / max(float(v_ego), 0.1)
       except (AttributeError, IndexError, TypeError, ValueError):
         k_pred = 0.0
-    k_act = 0.0
-    try:
-      k_act = abs(float(model.action.desiredCurvature))
-    except (AttributeError, TypeError, ValueError):
-      k_act = 0.0
-    if not np.isfinite(k_act):
-      k_act = 0.0
+    if action_curvature is None:
+      try:
+        k_act = abs(float(model.action.desiredCurvature))
+      except (AttributeError, TypeError, ValueError):
+        k_act = 0.0
+      if not np.isfinite(k_act):
+        k_act = 0.0
     return max(k_pred, k_act)
 
   def update(self, k_plan: float, k_model: float, v_ego: float, dt: float) -> None:

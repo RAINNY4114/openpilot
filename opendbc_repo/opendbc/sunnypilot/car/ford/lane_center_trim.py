@@ -233,6 +233,12 @@ class LaneCenterTrim:
     # 1 = blendful preferred (local as fallback), 2 = local preferred (blendful
     # only fills the frames the local estimator cannot use).  See update().
     self.blendful_mode = 2
+    # [DP_LCT_BLENDFUL_ONCE_20261220] On this device modeld_v2 already adds the
+    # blendful delta to modelV2.action.desiredCurvature, so the trim's own
+    # blendful path would add the same correction twice.  When True it is
+    # disabled here (the branch adds it only in the Ford layer because its
+    # modeld only publishes the value).  Set False if modeld stops injecting.
+    self.blendful_from_modeld = False
     self._e_prev = 0.0
     self._e_dot = 0.0
     self._e_valid = False
@@ -468,7 +474,7 @@ class LaneCenterTrim:
     (worst case 11.5 s settle, 1.5 cm residual, 1.04 m/s^3 jerk, no divergence)
     and it is also 2-4x gentler than the local law (jerk 0.26-0.52 vs 1.04).
     """
-    if blendful is None:
+    if blendful is None or self.blendful_from_modeld:
       return False, 0.0, "local"
     if not self.full_mode:
       # Lanefull off means "model path plus the user bias only".  blendful IS a

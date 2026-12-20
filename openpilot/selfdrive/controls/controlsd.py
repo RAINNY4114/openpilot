@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import math
+import os
 from numbers import Number
 
 from openpilot.cereal import log
@@ -23,6 +24,10 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
+from openpilot.sunnypilot.selfdrive.controls.lib.curvature_lead import (
+  apply_curvature_lead,
+  apply_curvature_exit_lead,
+)
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 
 State = log.SelfdriveState.OpenpilotState
@@ -30,6 +35,18 @@ LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
+
+# [DP_CURVE_LEAD_20261220] Ford-side parameter directory (same files the Ford
+# carcontroller hot-reloads).  Missing files fall back to the defaults below.
+_FORD_PARAM_DIR = "/data/ford_params"
+
+
+def _read_ford_param(name, default, cast=float):
+  try:
+    with open(os.path.join(_FORD_PARAM_DIR, name), "r") as f:
+      return cast(f.read().strip())
+  except Exception:
+    return default
 
 
 class Controls(ControlsExt):
@@ -53,6 +70,15 @@ class Controls(ControlsExt):
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+
+    # [DP_CURVE_LEAD_20261220] Adaptive plan-curvature lead (hwh-kavin
+    # sp-master-bp-260825): sample the model plan further ahead when a sharp
+    # bend is predicted and unwind earlier past the apex.  Read once and then
+    # hot-reloaded every 2 s from /data/ford_params.
+    self._curve_lead_tick = 0
+    self.curve_lead_enable = True
+    self.curve_lead_exit_enable = True
+    self._reload_curve_lead_params()
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -79,7 +105,32 @@ class Controls(ControlsExt):
       device_motion = Pose.from_device_motion(self.sm['deviceMotion'])
       self.calibrated_pose = self.pose_calibrator.build_calibrated_pose(device_motion)
 
+  def _reload_curve_lead_params(self) -> None:
+    self.curve_lead_enable = bool(int(_read_ford_param("dp_curve_lead", 1, int)))
+    self.curve_lead_exit_enable = bool(int(_read_ford_param("dp_curve_lead_exit", 1, int)))
+
+  def _apply_curve_lead(self, model_v2, v_ego: float, base_curvature: float, lat_delay: float) -> float:
+    """Return base_curvature advanced by the adaptive entry/exit lead.
+
+    Any malformed/partial model message falls back to the unmodified command so
+    the lead can never take controlsd down or inject a non-finite curvature.
+    """
+    try:
+      curvature = apply_curvature_lead(model_v2, v_ego, base_curvature, lat_delay)
+      if self.curve_lead_exit_enable:
+        curvature = apply_curvature_exit_lead(model_v2, v_ego, curvature, lat_delay)
+      if math.isfinite(curvature):
+        return float(curvature)
+    except Exception:
+      # Model message can be partially populated right after startup; silently
+      # fall back instead of logging at 100 Hz.
+      pass
+    return float(base_curvature)
+
   def state_control(self):
+    self._curve_lead_tick += 1
+    if (self._curve_lead_tick % 200) == 0:
+      self._reload_curve_lead_params()
     CS = self.sm['carState']
 
     # Update VehicleModel
@@ -140,12 +191,14 @@ class Controls(ControlsExt):
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
+    lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
     if self.sm.valid['lateralManeuverPlan']:
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
+      if CC.latActive and self.curve_lead_enable:
+        new_desired_curvature = self._apply_curve_lead(model_v2, CS.vEgo, new_desired_curvature, lat_delay)
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
-    lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
 
     actuators.curvature = self.desired_curvature
     steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,

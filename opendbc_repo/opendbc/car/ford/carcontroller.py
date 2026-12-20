@@ -94,6 +94,36 @@ _LAT_DT = DT_CTRL * CarControllerParams.STEER_STEP
 _ALPHA_TAU_UP_S = 0.35
 _ALPHA_TAU_DOWN_S = 0.60
 
+# [DP_CURVE_LEAD_20261220] hwh-kavin sp-master-bp-260825 VLT/entry shaping:
+# - on curve ENTRY (model predicts more curvature at t_base than the planner
+#   now) keep 80% of the extra VLT instead of 100%, so entry pre-steer does not
+#   cut the inside line in tight multi-lane turns;
+# - taper the VLT blend weight at low speed and on sharp curves while keeping
+#   full weight on gentle high-speed bends:
+#     b = clip(b * b_speed(v) * b_kappa(|kappa|), min(0.10, b), 0.60)
+_VLT_ENTER_KFAC = 0.8
+_BMOD_V_BP = (8.0, 22.0)
+_BMOD_V_V = (0.45, 1.0)
+_BMOD_KAPPA_BP = (0.001, 0.010)
+_BMOD_KAPPA_V = (1.0, 0.55)
+_BMOD_MIN = 0.10
+_BMOD_MAX = 0.60
+
+# [DP_CURVE_LEAD_20261220] PSCM post-override stall blip (mode 0 pulse), from
+# the same branch.  After a driver-touch the PSCM can honour path_angle at only
+# ~0.5x while the deviation clip pins kappa_cmd to measured + budget; a short
+# mode-0 pulse -- the identical panda-clean wire pattern the human-turn override
+# sends -- resets the PSCM authority, after which path_angle ramps back in from
+# zero through the soft ROC.  The press-release blip fires proactively on the
+# falling edge of a sustained press while the car is straight, and the reactive
+# stall detector stays as a backstop.
+_STALL_HOLD_S = 0.5          # accumulated clip-binding time before a pulse fires
+_STALL_BLIP_FRAMES = 6       # mode-0 pulse length (6 frames @ 20 Hz = 300 ms)
+_STALL_COOLDOWN_S = 2.0      # re-arm delay after a pulse
+_STALL_MAX_BLIPS = 3         # give up on a stuck episode
+_PRESS_BLIP_MIN_S = 0.5      # press must last this long before its release earns a pulse
+_BLIP_MAX_PATH_ANGLE = 0.10  # rad; never fire a pulse in a curve
+
 
 def _curvature_error(kappa: float, v: float, current_curvature=None) -> float:
   """Deviation budget around the measured curvature (1/m).
@@ -209,6 +239,26 @@ class FordPathAngleGate:
     self.lane_center_offset = 0.0
     self.lane_center_strength = 0.0
     self.lct_straight = True
+    # [DP_CURVE_LEAD_20261220] pre-blendful model curvature published in
+    # modelDataV2SP.modelCurvature; keeps BendState from reading the lane-centre
+    # nudge as road curvature.
+    self.model_curvature_sp = None
+    self.blend_mod = 1.0
+    # [DP_LCT_BLENDFUL_ONCE_20261220] modeld_v2 already adds blendful to
+    # modelV2.action.desiredCurvature on this device, so LaneCenterTrim must not
+    # add the same delta again.  Set dp_lct_blendful_modeld=0 only if modeld is
+    # changed to stop injecting it.
+    self.blendful_from_modeld = True
+    self.lane_center_trim.blendful_from_modeld = True
+    # [DP_CURVE_LEAD_20261220] PSCM stall / press-release blip state
+    self.stall_blip_enable = True
+    self.press_blip_enable = True
+    self.stall_blip_hold_s = 0.0
+    self.stall_blip_frames_left = 0
+    self.stall_blip_cooldown_s = 0.0
+    self.stall_blip_count = 0
+    self.stall_blip_active = False
+    self.press_timer_s = 0.0
 
     self.model = None
     self.lateral_delay = 0.12
@@ -313,11 +363,20 @@ class FordPathAngleGate:
     # 9.3-25 m/s diverges above it, so the clip stops at 1.0 on purpose.
     self.lane_center_trim.blendful_gain = float(np.clip(
       _read_param("dp_lct_blendful_gain", 1.0, float), 0.5, 1.0))
+    self.blendful_from_modeld = bool(int(_read_param("dp_lct_blendful_modeld", 1, int)))
+    self.lane_center_trim.blendful_from_modeld = self.blendful_from_modeld
+    # [DP_CURVE_LEAD_20261220] branch VLT blend modulation and PSCM blips
+    self.blend_mod = float(np.clip(_read_param("dp_ford_angle_bmod", 1.0, float), 0.0, 1.0))
+    self.stall_blip_enable = bool(int(_read_param("dp_ford_stall_blip", 1, int)))
+    self.press_blip_enable = bool(int(_read_param("dp_ford_press_blip", 1, int)))
 
-  def set_context(self, model, lateral_delay, blendful=None):
+  def set_context(self, model, lateral_delay, blendful=None, model_curvature=None):
     self.model = model
-    # (delta_curvature, trust) from modelDataV2SP, or None
-    self.blendful = blendful if self.lct_blendful_mode > 0 else None
+    self.model_curvature_sp = model_curvature
+    # (delta_curvature, trust) from modelDataV2SP, or None.  When modeld already
+    # injected blendful into desiredCurvature, do not let LaneCenterTrim add it
+    # a second time (see blendful_from_modeld).
+    self.blendful = blendful if (self.lct_blendful_mode > 0 and not self.blendful_from_modeld) else None
     if lateral_delay is not None:
       try:
         delay = float(lateral_delay)
@@ -404,6 +463,13 @@ class FordPathAngleGate:
 
     k = kappa_plan
     b = float(np.clip(self.blend, 0.0, 1.0))
+    if self.blend_mod > 0.0 and b > 0.0:
+      # [DP_CURVE_LEAD_20261220] dynamic blend modulation (reference branch
+      # 2026-08-30): soften model-lookahead weight at low speed / sharp curves.
+      b_speed = float(np.interp(v, _BMOD_V_BP, _BMOD_V_V))
+      b_kappa = float(np.interp(abs(kappa_plan), _BMOD_KAPPA_BP, _BMOD_KAPPA_V))
+      b_mod = float(np.clip(b * b_speed * b_kappa, min(_BMOD_MIN, b), _BMOD_MAX))
+      b = b + self.blend_mod * (b_mod - b)
 
     rates = None
     if _BP_MODEL_AVAILABLE and self.model is not None and v > 9:
@@ -422,7 +488,7 @@ class FordPathAngleGate:
       # g_vlt is 1 - ramp(|k_plan|, VLT_GATE_BP): VLT holds full authority on gentle
       # bends and hands control back to the planner as the bend tightens. Threshold
       # now lives in lat_pipeline.py with every other bend number.
-      kfac = 1.0 if entering else self.bend.g_vlt
+      kfac = _VLT_ENTER_KFAC if entering else self.bend.g_vlt
       sfac = float(np.interp(v, [_VLT_V_LOW_MS, _VLT_V_HIGH_MS], [1.0, 0.0]))
       self.vlt = t_base + self.vlt_extra_max * sfac * kfac
       pred = float(np.interp(self.vlt, ModelConstants.T_IDXS, curvs))
@@ -462,6 +528,44 @@ class FordPathAngleGate:
     self.kappa_blend = k
     return k
 
+  def _reset_blip_state(self) -> None:
+    self.stall_blip_hold_s = 0.0
+    self.stall_blip_frames_left = 0
+    self.stall_blip_cooldown_s = 0.0
+    self.stall_blip_count = 0
+    self.stall_blip_active = False
+    self.press_timer_s = 0.0
+
+  def _update_stall_detector(self, steering_pressed: bool, current_curvature, k_path: float, v: float) -> None:
+    """Reactive PSCM stall detector (backstop for the press-release blip).
+
+    Fires when the planner demand (k_path) leads measured curvature by more
+    than twice the deviation budget while the deviation clip was actually
+    binding for _STALL_HOLD_S accumulated seconds, hands-free and straight-ish.
+    Mirrors lateral_angle_ext.py's stall detector; the pulse itself is applied
+    at the top of update() on the next tick.
+    """
+    self.stall_blip_cooldown_s = max(0.0, self.stall_blip_cooldown_s - _LAT_DT)
+    if not self.stall_blip_enable or self.mode < 2 or current_curvature is None:
+      self.stall_blip_hold_s = 0.0
+      return
+    gap = float(k_path) - float(current_curvature)
+    gap_min = 2.0 * _curvature_error(k_path, v, current_curvature)
+    stalled = (not steering_pressed and not self.lane_change and v > 9.0
+               and abs(gap) > gap_min and abs(k_path) > abs(current_curvature))
+    if stalled:
+      if self.dev_limited and self.stall_blip_cooldown_s <= 0.0:
+        self.stall_blip_hold_s += _LAT_DT
+      if (self.stall_blip_hold_s >= _STALL_HOLD_S and self.stall_blip_count < _STALL_MAX_BLIPS
+          and abs(self.c1) < _BLIP_MAX_PATH_ANGLE):
+        self.stall_blip_frames_left = _STALL_BLIP_FRAMES
+        self.stall_blip_hold_s = 0.0
+        self.stall_blip_count += 1
+    else:
+      self.stall_blip_hold_s = 0.0
+      if steering_pressed or abs(gap) < 0.5 * gap_min:
+        self.stall_blip_count = 0
+
   def update(self, lat_active: bool, kappa: float, v_ego: float,
              steering_pressed: bool = False, steering_angle_deg: float = 0.0,
              current_curvature=None):
@@ -475,7 +579,11 @@ class FordPathAngleGate:
     # One bend estimate per tick, shared by the VLT taper, the inward-cut trim and
     # LaneCenterTrim. Each stage used to recompute its own from a different lookahead
     # with a different threshold, so tuning one silently moved the others.
-    self.bend.update(k_plan, BendState.model_curvature(self.model, v), v, _LAT_DT)
+    # [DP_CURVE_LEAD_20261220] Prefer the pre-blendful model curvature published
+    # in modelDataV2SP.modelCurvature so lane-centre nudges inside the action
+    # curvature do not open the bend gates on straights.
+    k_model = BendState.model_curvature(self.model, v, action_curvature=self.model_curvature_sp)
+    self.bend.update(k_plan, k_model, v, _LAT_DT)
 
     if self.humanturn_enable and self.mode >= 2:
       self.human_turn_active = self.human_turn.update(
@@ -501,6 +609,7 @@ class FordPathAngleGate:
       self.dev_limited = False
       self.trim_limited = False
       self._unwind_latch = False
+      self._reset_blip_state()
       return 0.0, k_plan
 
     if self.human_turn_active:
@@ -517,7 +626,45 @@ class FordPathAngleGate:
       self.dev_limited = False
       self.trim_limited = False
       self._unwind_latch = False
+      self._reset_blip_state()
       return 0.0, 0.0
+
+    # [DP_CURVE_LEAD_20261220] Proactive press-release blip: the falling edge
+    # of a sustained driver press earns an immediate mode-0 pulse while the car
+    # is straight and the command is small (see module constants).
+    if self.press_blip_enable and self.mode >= 2:
+      if steering_pressed:
+        self.press_timer_s += _LAT_DT
+      else:
+        if (self.press_timer_s >= _PRESS_BLIP_MIN_S and self.stall_blip_cooldown_s <= 0.0
+            and self.stall_blip_frames_left <= 0 and abs(self.c1) < _BLIP_MAX_PATH_ANGLE):
+          self.stall_blip_frames_left = _STALL_BLIP_FRAMES
+        self.press_timer_s = 0.0
+    else:
+      self.press_timer_s = 0.0
+
+    # Mode-0 pulse in progress: hold lateral inactive and reset the lateral
+    # state so path_angle ramps back in from zero through the soft ROC.
+    if self.stall_blip_frames_left > 0:
+      self.stall_blip_frames_left -= 1
+      self.stall_blip_active = True
+      self.lane_center_trim.reset()
+      self.inset.reset()
+      self.in_curve = False
+      self.alpha = 0.0
+      self.c1 = 0.0
+      self.c2 = 0.0
+      self.kappa = 0.0
+      self._k_last = k_plan
+      self._k_plan_last = k_plan
+      self.angle_rate_limited = False
+      self.dev_limited = False
+      self.trim_limited = False
+      self._unwind_latch = False
+      if self.stall_blip_frames_left <= 0:
+        self.stall_blip_cooldown_s = _STALL_COOLDOWN_S
+      return 0.0, 0.0
+    self.stall_blip_active = False
 
     # ---- Stage A: path shaping (VLT blend / lane-change gain / damping), no clip yet ----
     k_path = self._shape_kappa(k_plan, v, current_curvature)
@@ -652,6 +799,7 @@ class FordPathAngleGate:
       else:
         self.c2 = kappa
       self._k_last = kappa
+      self._update_stall_detector(bool(steering_pressed), current_curvature, k_path, v)
       # 返回平滑后的 c1：原实现返回 0.0，内部即使保留 c1 状态也无意义，
       # CAN 上方向盘直接跳到 0，出弯产生弹回。
       return self.c1, self.c2
@@ -684,6 +832,7 @@ class FordPathAngleGate:
     self.c2 = self._move(self.c2, c2_t, self._curv_step(v))
     self.angle_rate_limited = bool(abs(self.c1 - c1_t) > 1e-9)
     self._k_last = kappa
+    self._update_stall_detector(bool(steering_pressed), current_curvature, k_path, v)
 
     return self.c1, self.c2
 
@@ -842,18 +991,28 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       pass
 
     blendful = None
+    model_curvature = None
     try:
-      if model is not None and gate.lct_blendful_mode > 0 and sm.alive['modelDataV2SP'] and sm.valid['modelDataV2SP']:
+      if model is not None and sm.alive['modelDataV2SP'] and sm.valid['modelDataV2SP']:
         mdv2sp = sm['modelDataV2SP']
-        # This is already a curvature delta, not the source model curvature.
-        k_delta = float(mdv2sp.blendfulCurvature)
-        trust = float(mdv2sp.blendfulTrust)
-        if math.isfinite(k_delta) and math.isfinite(trust):
-          blendful = (k_delta, trust)
+        # [DP_CURVE_LEAD_20261220] Pre-blendful model curvature (modeld passes
+        # the action curvature to blendful before adding its lane-centre delta).
+        try:
+          mc = float(mdv2sp.modelCurvature)
+          if math.isfinite(mc):
+            model_curvature = mc
+        except (AttributeError, TypeError, ValueError, OverflowError):
+          pass
+        if gate.lct_blendful_mode > 0:
+          # This is already a curvature delta, not the source model curvature.
+          k_delta = float(mdv2sp.blendfulCurvature)
+          trust = float(mdv2sp.blendfulTrust)
+          if math.isfinite(k_delta) and math.isfinite(trust):
+            blendful = (k_delta, trust)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
       pass
 
-    gate.set_context(model, delay, blendful)
+    gate.set_context(model, delay, blendful, model_curvature)
 
   def update(self, CC, CC_SP, CS, now_nanos):
     can_sends = []
@@ -916,7 +1075,12 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         steering_angle_deg=float(CS.out.steeringAngleDeg),
         current_curvature=float(current_curvature))
 
-      lat_active_cmd = bool(CC.latActive) and not self.path_angle_gate.human_turn_active
+      lat_active_cmd = (bool(CC.latActive) and not self.path_angle_gate.human_turn_active
+                        and not self.path_angle_gate.stall_blip_active)
+      if self.path_angle_gate.stall_blip_active:
+        # Mode-0 pulse: ramp path_angle/curvature back in from zero afterwards
+        self.apply_curvature_last = 0.0
+        self.anti_overshoot_curvature_last = 0.0
 
       if self.CP.flags & FordFlags.CANFD:
         # TODO: extended mode
