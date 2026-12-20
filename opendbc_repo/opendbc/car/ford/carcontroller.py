@@ -90,6 +90,26 @@ _LCT_ZERO_V = 0.0  # [LOWSPEED_LAUNCH_20261218] blend c2 by v/3 instead of hard 
 # derived from this one number.
 _LAT_DT = DT_CTRL * CarControllerParams.STEER_STEP
 
+# [FORD_ALPHA_20261220] alpha blend-weight slew time constants (seconds).
+_ALPHA_TAU_UP_S = 0.35
+_ALPHA_TAU_DOWN_S = 0.60
+
+
+def _curvature_error(kappa: float, v: float, current_curvature=None) -> float:
+  """Deviation budget around the measured curvature (1/m).
+
+  Straight line keeps the stock 0.002 1/m; a confirmed bend opens up to
+  0.003 1/m so the lane-centre trim is not clipped by the plan's own lead/lag.
+  """
+  base = float(CarControllerParams.CURVATURE_ERROR)
+  if v <= 9.0:
+    return base
+  k = abs(float(kappa))
+  if current_curvature is not None:
+    k = max(k, abs(float(current_curvature)))
+  ramp = float(np.clip((k - 0.002) / 0.004, 0.0, 1.0))
+  return base + 0.001 * ramp
+
 _HUMAN_TURN_ANGLE_DEG = 45.0
 _HUMAN_TURN_HOLD_S = 1.5
 _HUMAN_TURN_HOLD_PRETURNED_S = 3.0
@@ -340,24 +360,13 @@ class FordPathAngleGate:
     return float(np.interp(abs(kappa), self._GAIN_CURV_BP, (low, self.gain_high)))
 
   def _step_alpha(self, target, kappa, v):
-    g = self._angle_gain(kappa, v)
-    pa_full = abs(kappa) * v * g
-    cu_full = abs(kappa)
-    dk = abs(kappa - self._k_last)
-
-    used_pa = dk * v * g * self.alpha
-    used_cu = dk * (1.0 - self.alpha)
-
-    budget_pa = max(self._pa_step(v) - used_pa, 0.0)
-    budget_cu = max(self._curv_step(v) - used_cu, 0.0)
-
-    d = 1.0
-    if pa_full > 1e-9:
-      d = min(d, budget_pa / pa_full)
-    if cu_full > 1e-9:
-      d = min(d, budget_cu / cu_full)
-
-    self.alpha = float(np.clip(target, self.alpha - d, self.alpha + d))
+    # [FORD_ALPHA_20261220] alpha is a blend weight, not an actuator output.
+    # Tying its slew to the path-angle/curvature rate budgets made alpha crawl
+    # in fast bends (several seconds to reach 1), so Angle mode never took over.
+    # c1/c2 are still rate-limited by _move() below, so the output stays smooth.
+    tau = _ALPHA_TAU_UP_S if target > self.alpha else _ALPHA_TAU_DOWN_S
+    step = 1.0 - math.exp(-_LAT_DT / tau)
+    self.alpha = float(np.clip(target, self.alpha - step, self.alpha + step))
     return self.alpha
 
   @staticmethod
@@ -421,9 +430,21 @@ class FordPathAngleGate:
       falling = abs(kappa_plan) < abs(self._k_plan_last) - _EXIT_FALLING_DK
       if (not entering) and (self.dbc_sat or falling):
         b = b * _EXIT_BLEND_SCALE
-      if b > 1e-6:
+      # [FORD_VLT_ONESIDED_20261220] VLT may only ADD anticipation, never
+      # attenuate the planner's curvature.  On high-speed gentle bends the
+      # model's plan path (orientationRate) lags the action head badly
+      # (seg16: pred(0.2 s)/desired ~ 0.18, desired ~1.7e-3), so the old
+      # symmetric blend cut the CAN curvature command to ~47% of desired and
+      # the car drifted to the lane edge.  Blend only when the predicted
+      # curvature is in the same direction and larger than the plan; when the
+      # plan is near zero (curve entry from a straight) still allow the lead.
+      same_dir = pred * kappa_plan > 0.0
+      near_zero = abs(kappa_plan) < 3e-4
+      if b > 1e-6 and abs(pred) > abs(kappa_plan) and (same_dir or near_zero):
         k = pred * b + kappa_plan * (1.0 - b)
-      self.blend_eff = b
+        self.blend_eff = b
+      else:
+        self.blend_eff = 0.0
     else:
       self.vlt = 0.0
       self.kappa_pred = 0.0
@@ -501,8 +522,8 @@ class FordPathAngleGate:
     # ---- Stage A: path shaping (VLT blend / lane-change gain / damping), no clip yet ----
     k_path = self._shape_kappa(k_plan, v, current_curvature)
     if v > 9.0 and current_curvature is not None:
-      k_path_clipped = float(np.clip(k_path, current_curvature - CarControllerParams.CURVATURE_ERROR,
-                                     current_curvature + CarControllerParams.CURVATURE_ERROR))
+      ce = _curvature_error(k_path, v, current_curvature)
+      k_path_clipped = float(np.clip(k_path, current_curvature - ce, current_curvature + ce))
     else:
       k_path_clipped = k_path
     # telemetry keeps its old meaning: shaped path after the path-only deviation clip
@@ -536,8 +557,8 @@ class FordPathAngleGate:
     self.dev_limited = False
     self.trim_limited = False
     if v > 9.0 and current_curvature is not None:
-      kappa = float(np.clip(kappa_raw, current_curvature - CarControllerParams.CURVATURE_ERROR,
-                            current_curvature + CarControllerParams.CURVATURE_ERROR))
+      ce = _curvature_error(kappa_raw, v, current_curvature)
+      kappa = float(np.clip(kappa_raw, current_curvature - ce, current_curvature + ce))
       self.dev_limited = bool(abs(kappa - kappa_raw) > 1e-9)
       path_reduction = abs(k_path_clipped - k_path)
       self.trim_limited = bool(abs(kappa - kappa_raw) > path_reduction + 1e-9)
@@ -556,13 +577,18 @@ class FordPathAngleGate:
       self.in_curve = False
       a_target = 0.0
     else:
+      # [FORD_CURVE_GATE_20261220] lat_accel alone is speed-squared: it opens
+      # on fast gentle bends but stays silent in slow tight bends, the opposite
+      # of where path-angle control is needed. OR in the shared bend estimate
+      # (g_boost > 0.5 ~ |k_model| >= 0.005) so sustained bends open the gate.
+      curve_model = self.bend.g_boost > 0.5
       if v < self.min_v:
         self.in_curve = False
       elif self.in_curve:
-        if lat_accel < self.exit:
+        if lat_accel < self.exit and not curve_model:
           self.in_curve = False
       else:
-        if lat_accel > self.enter:
+        if lat_accel > self.enter or curve_model:
           self.in_curve = True
       a_target = 1.0 if self.in_curve else 0.0
 
@@ -589,31 +615,31 @@ class FordPathAngleGate:
         if v < _LCT_ZERO_V:
           self.c2 = self._move(self.c2, 0.0, self._curv_step(v))
         else:
-          # Straight-line path: VLT is a bend-only feature by design, so c2 tracks the
-          # planner curvature plus the trim increment, capped to a gentler budget because
-          # this path bypasses the in-curve alpha scaling. The increment is the SAME
-          # quantity the in-curve branch consumes. Previously c2 was rebuilt from
-          # kappa_passthrough (no VLT) while the increment was measured against
-          # kappa_shaped (with VLT), so the two branches disagreed about what "kappa"
-          # meant and the hand-over only looked smooth because of the rate limiter.
+          # Straight-line path: c2 must track the SHAPED path (VLT blend / lane-change
+          # gain / damping) plus the trim increment, exactly like the in-curve branch.
+          # [FORD_LCT_BASE_20261220] It used to rebuild c2 from raw k_plan, dropping
+          # the VLT prediction delta (18.7% of frames differ by >0.0005 1/m, max
+          # 0.005), so at the alpha hand-over Angle mode jumped while LCT kept
+          # correcting against the shaped path -- the two stages pulled against each
+          # other. Using k_path makes both branches agree on what "kappa" means.
           delta = inset_delta
           if self.lct_straight and self.enable_lane_positioning:
             delta = trim_delta
           clip_lim = float(np.clip(max(_LCT_STRAIGHT_CLIP, _STRAIGHT_LATACC / max(v * v, 1.0)),
-                                   _LCT_STRAIGHT_CLIP, _STRAIGHT_CLIP_MAX))
+                                   _LCT_STRAIGHT_CLIP, _STRAIGHT_CLIP_MAX + 0.002 * self.bend.g_boost))
           delta_clipped = float(np.clip(delta, -clip_lim, clip_lim))
           # [LOWSPEED_LAUNCH_20261218] _LCT_ZERO_V is now 0 so the launch no longer
           # dumps c2 to zero abruptly. Scale the straight-branch target by v/3 so
           # standstill still relaxes to zero (no launch right-pull from VM angle
           # distortion) while 0-3 m/s blends the trim in smoothly.
           low_blend = float(np.clip(max(float(v_ego), 0.0) / 3.0, 0.0, 1.0))
-          c2_raw = low_blend * (k_plan + delta_clipped)
+          c2_raw = low_blend * (k_path + delta_clipped)
           # [FORD_BUDGET_ALIGN_20261216] Same single deviation budget as the in-curve
           # branch: this path feeds c2 straight to CAN without the alpha scaling, so it
           # must still stay inside current_curvature +/- CURVATURE_ERROR.
           if v > 9.0 and current_curvature is not None:
-            c2_tgt = float(np.clip(c2_raw, current_curvature - CarControllerParams.CURVATURE_ERROR,
-                                   current_curvature + CarControllerParams.CURVATURE_ERROR))
+            ce = _curvature_error(c2_raw, v, current_curvature)
+            c2_tgt = float(np.clip(c2_raw, current_curvature - ce, current_curvature + ce))
             self.dev_limited = bool(abs(c2_tgt - c2_raw) > 1e-9)
             self.trim_limited = bool(abs(delta_clipped - delta) > 1e-9 or
                                      (self.dev_limited and abs(delta_clipped) > 1e-9))
@@ -684,12 +710,115 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.path_angle_gate = FordPathAngleGate()
     self.path_angle_gate.reload()
 
+    # [APA port] Active Park Assist state (ported from branch `apa`).
+    # Only used when CP.flags & FordFlags.APA (dp_ford_apa_enable == 1 at startup).
+    self.apa_last_angle = 0.0
+    self.apa_counter = 0
+    self.apa_eightysix = 0
+    self.apa_sapp_config = 0
+    self.apa_sapp_config_last = 0
+    self.apa_angle_req = 0
+    self.apa_angle_req_last = 0
+    self.apa_sapp_action = 0
+
     self.sm = None
     if _BP_MODEL_AVAILABLE:
       try:
         self.sm = _cereal_messaging.SubMaster(['modelV2', 'lateralDelay', 'modelDataV2SP'])
       except Exception:
         self.sm = None
+
+  def apa_update(self, CC, CS, can_sends):
+    """
+    Active Park Assist control, ported from RAINNY4114/opendbc-sunnypilot branch `apa`
+    (opendbc/car/ford/carcontroller.py::CarController.apa_update).
+
+    Sends ParkAid_Data (0x3A8) at 50Hz on the main bus with a PSCM handshake:
+      CS.apa_handshake: 0=Closed, 1=Open, 2=Active, 3=Fault
+      SAPPStatusCoding cycle: 0 -> 70 -> 86 -> 224 -> 16 (steady state)
+
+    Rate-limits the desired steering angle per the windup/unwind speed tables.
+    """
+    enabled = CC.latActive
+    apply_angle = CC.actuators.steeringAngleDeg
+
+    # Only run at APA_STEER_STEP cadence (50Hz with 100Hz controls)
+    if (self.frame % CarControllerParams.APA_STEER_STEP) != 0:
+      return
+
+    if not enabled:
+      self.apa_counter = 0
+      self.apa_eightysix = 0
+      self.apa_angle_req = 0
+      self.apa_sapp_action = 0
+    else:
+      self.apa_counter += 1
+
+      # init handshake: send config 70 until PSCM responds
+      if CS.apa_handshake == 0 and self.apa_sapp_config_last not in (16, 86, 224):
+        self.apa_sapp_config = 70
+
+      # PSCM acks (handshake=1); after 8 frames at ack, advance to config 86
+      if CS.apa_handshake == 1 and self.apa_counter > 8:
+        self.apa_sapp_config = 86
+        self.apa_eightysix += 1
+
+      # 5 more frames at 86, start requesting angle
+      if CS.apa_handshake == 1 and self.apa_counter > 13 and self.apa_sapp_config_last == 86:
+        self.apa_angle_req = 1
+
+      # 20 frames at 86: reset counters, keep angle request
+      if self.apa_sapp_config_last == 86 and self.apa_eightysix == 20:
+        self.apa_counter = 0
+        self.apa_eightysix = 0
+        self.apa_angle_req = 1
+
+      # PSCM enters Active (handshake=2): advance to config 224
+      if CS.apa_handshake == 2 and self.apa_sapp_config_last != 16:
+        self.apa_sapp_config = 224
+        self.apa_angle_req = 1
+        self.apa_sapp_action += 1
+
+      # after 3 frames at 224, move to steady config 16
+      if CS.apa_handshake == 2 and self.apa_sapp_action >= 3 and self.apa_sapp_config_last == 224:
+        self.apa_sapp_config = 16
+        self.apa_angle_req = 1
+
+      # PSCM fault: reset and retry
+      if CS.apa_handshake == 3:
+        self.apa_sapp_config = 0
+        self.apa_counter = 0
+        self.apa_angle_req = 0
+
+    self.apa_sapp_config_last = self.apa_sapp_config
+    self.apa_angle_req_last = self.apa_angle_req
+
+    # angle clip by speed
+    angle_lim = float(np.interp(CS.out.vEgo, CarControllerParams.APA_ANGLE_MAX_BP,
+                                CarControllerParams.APA_ANGLE_MAX_V))
+    apply_angle = float(np.clip(apply_angle, -angle_lim, angle_lim))
+
+    # rate limit by speed (windup vs unwind)
+    if enabled:
+      if self.apa_last_angle * apply_angle > 0. and abs(apply_angle) > abs(self.apa_last_angle):
+        rate_lim = float(np.interp(CS.out.vEgo, CarControllerParams.APA_ANGLE_DELTA_BP,
+                                   CarControllerParams.APA_ANGLE_DELTA_V))  # windup
+      else:
+        rate_lim = float(np.interp(CS.out.vEgo, CarControllerParams.APA_ANGLE_DELTA_BP,
+                                   CarControllerParams.APA_ANGLE_DELTA_VU))  # unwind
+      apply_angle = float(np.clip(apply_angle, self.apa_last_angle - rate_lim,
+                                  self.apa_last_angle + rate_lim))
+    else:
+      apply_angle = CS.out.steeringAngleDeg  # follow measured when disengaged
+
+    self.apa_last_angle = apply_angle
+
+    # ApaSys_D_Stat: phoenix sent 0 ("Null") — keep same for parity
+    sapp_action = 0
+    can_sends.append(fordcan.create_apa_command(
+      self.packer, self.CAN, apply_angle, self.apa_angle_req_last,
+      self.apa_sapp_config_last, sapp_action,
+    ))
 
   def _inject_model_context(self):
     gate = self.path_angle_gate
@@ -755,8 +884,13 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         self, CS, CC_SP, self.packer, self.frame, self.last_button_frame, self.CAN))
 
     ### lateral control ###
+    # [APA port] branch `apa`: on APA platforms lateral control goes through
+    # ParkAid_Data (0x3A8) instead of LMC/LKA. Off unless dp_ford_apa_enable == 1.
+    apa_enabled = bool(self.CP.flags & FordFlags.APA)
+    if apa_enabled:
+      self.apa_update(CC, CS, can_sends)
     # send steer msg at 20Hz
-    if (self.frame % CarControllerParams.STEER_STEP) == 0:
+    elif (self.frame % CarControllerParams.STEER_STEP) == 0:
       self._inject_model_context()
 
       if self.CP.carFingerprint in (CAR.FORD_BRONCO_SPORT_MK1, CAR.FORD_F_150_MK14):
@@ -769,8 +903,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       current_curvature = -CS.out.yawRate / max(CS.out.vEgoRaw, 0.1)
       # No blending at low speed due to lack of torque wind-up and inaccurate current curvature
       if CS.out.vEgoRaw > 9:
-        apply_curvature = float(np.clip(apply_curvature, current_curvature - CarControllerParams.CURVATURE_ERROR,
-                                        current_curvature + CarControllerParams.CURVATURE_ERROR))
+        ce = _curvature_error(apply_curvature, CS.out.vEgoRaw, current_curvature)
+        apply_curvature = float(np.clip(apply_curvature, current_curvature - ce,
+                                        current_curvature + ce))
       apply_curvature = CarControllerParams.CURVATURE_LIMITS.apply_limits(apply_curvature, self.apply_curvature_last, CS.out.vEgoRaw,
                                                                           0., CC.latActive, CarControllerParams.STEER_STEP)
       self.apply_curvature_last = apply_curvature
@@ -796,8 +931,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       else:
         can_sends.append(fordcan.create_lat_ctl_msg(self.packer, self.CAN, lat_active_cmd, 0., -path_angle_cmd, -curvature_cmd, 0.))
 
-    # send lka msg at 33Hz
-    if (self.frame % CarControllerParams.LKA_STEP) == 0:
+    # send lka msg at 33Hz (not on APA platforms)
+    if (not apa_enabled) and (self.frame % CarControllerParams.LKA_STEP) == 0:
       can_sends.append(fordcan.create_lka_msg(self.packer, self.CAN))
 
     ### longitudinal control ###
@@ -864,7 +999,10 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.lead_distance_bars_last = hud_control.leadDistanceBars
 
     new_actuators = actuators.as_builder()
-    new_actuators.curvature = self.apply_curvature_last
+    if apa_enabled:
+      new_actuators.steeringAngleDeg = self.apa_last_angle
+    else:
+      new_actuators.curvature = self.apply_curvature_last
     new_actuators.accel = self.accel
     new_actuators.gas = self.gas
 

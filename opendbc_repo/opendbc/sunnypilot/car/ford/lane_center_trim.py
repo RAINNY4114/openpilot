@@ -81,6 +81,8 @@ _LOOKAHEAD_MAX_M = 35.0
 # Replaying those logs, 0.004 cuts trim 0.2-0.6 Hz and 0.6-1.5 Hz RMS by 19-25% (with
 # pos_gain 1.0 by 34-37% / 23-35%) while clean-window |off| stays at 0.07 m.  Restore 0.004.
 _MAX_RAW_CORRECTION = 0.004
+# [FORD_CURVE_BUDGET_20261220] extra raw headroom at full bend (g_boost=1)
+_CURVE_RAW_BOOST = 0.004
 _DEFAULT_TAU_S = 0.08
 _DEFAULT_ROC_PER_S = 0.02         # 1/m per second
 
@@ -153,6 +155,21 @@ _TRUST_RELEASE_TAU_S = 1.2        # hold trust through short dropouts
 _WIDTH_LEARN_TAU_S = 8.0          # slowly learn lane width from two good lines
 _WIDTH_CLIP = (2.7, 4.5)
 
+# [FORD_LCT_ROBUST_20261220] Night tunnel / dashed-line protection.
+# Measured on route 0000000b seg16 (22 m/s tunnel): laneLineProbs collapsed to
+# 0.01-0.05 for 1.5-2.5 s, the car drifted 1.3-1.6 m to the lane edge, then the
+# model re-associated the lane pair to the ADJACENT lane in 0.1-0.15 s (offset
+# jump +-2.8-3.0 m, lane std 0.05 -> 1-3 m).  Trust used to jump straight to the
+# new high q and the trim steered the car across the dashed line.  Guard the
+# lane-pair jump and rate-limit trust acquisition; hold/fade the last trim on
+# invalid frames instead of dropping it to zero.
+_TRUST_RISE_TAU_S = 0.40          # trust acquisition time constant (s)
+_LANE_JUMP_GUARD_M = 1.2          # reject lane-center jumps larger than this (m)
+_LANE_JUMP_GUARD_TAU_M = 0.6      # tighter jump threshold while line std is high (m)
+_LANE_STD_SUSPECT = 0.40          # line std above which a jump is suspect
+_LANE_JUMP_HOLD_S = 2.0           # hold-off before accepting a persistent new lane pair (s)
+_WIDTH_JUMP_M = 0.7               # reject both-lines width jumps larger than this (m)
+
 # --- confirmed-curve authority boost [FORD_CURVE_GAIN_20261203] -------------
 # 840-segment replay: at |kplan| 0.010-0.040 the car sits ~19 cm outside the
 # lane because trust plus the smoothing/rate limit hold the correction below
@@ -224,6 +241,10 @@ class LaneCenterTrim:
     self._src = None
     # per-tick authority source; None means "use the local estimator's _trust"
     self._src_trust = None
+    # [FORD_LCT_ROBUST_20261220] lane-pair jump guard / trust-rise state
+    self._time_s = 0.0
+    self._prev_center0 = None
+    self._jump_hold_until = 0.0
 
   def reset(self) -> None:
     self._correction = 0.0
@@ -234,6 +255,9 @@ class LaneCenterTrim:
     self._e_valid = False
     self._src = None
     self._src_trust = None
+    self._time_s = 0.0
+    self._prev_center0 = None
+    self._jump_hold_until = 0.0
 
   @property
   def correction(self) -> float:
@@ -257,6 +281,7 @@ class LaneCenterTrim:
               when the local estimator has nothing.
     """
     dt = max(float(dt), 1e-3)
+    self._time_s += dt
     self._near_active = False
     # authority source for THIS tick; _trust stays the local estimator's own
     # quality state so a blendful gap-fill cannot leave elevated authority behind
@@ -288,16 +313,27 @@ class LaneCenterTrim:
       if not valid:
         valid, raw, src = self._raw_correction(model, v_ego, offset, dt)
     if not valid:
-      # Let trust bleed off instead of snapping; a single lost frame in a bend
-      # must not throw away the whole correction.
+      # [FORD_LCT_HOLD_20261220] Hold-and-fade the last trim instead of
+      # returning bare kappa_cmd: a 1.5-2.5 s tunnel lane-line dropout used to
+      # zero the lane-centering term instantly, leaving only the model path
+      # curvature and letting the car drift 1.3-1.6 m to the lane edge.
       self._trust *= float(np.exp(-dt / _TRUST_RELEASE_TAU_S))
-      if self._trust < 0.02:
-        self._correction = 0.0
       # break the lead-term history: differencing across a dropout would inject
       # a huge fake rate on the first good frame back
       self._e_valid = False
       self._src = None
-      return kappa_cmd
+      low = float(np.clip((8.33 - v_ego) / 2.33, 0.0, 1.0))
+      tau = self.tau_s * (1.0 - low) + min(self.tau_s, 0.30) * low
+      alpha = 1.0 - np.exp(-dt / max(tau, 1e-3))
+      roc_per_s = min(self.roc_per_s, _JERK_BUDGET / max(v_ego * v_ego, 1.0))
+      roc_per_s = roc_per_s * (1.0 - low) + max(roc_per_s, 0.006) * low
+      roc = roc_per_s * dt
+      filtered = float((1.0 - alpha) * self._correction)
+      self._correction = float(np.clip(filtered, self._correction - roc,
+                                        self._correction + roc))
+      if abs(self._correction) < 1e-6:
+        self._correction = 0.0
+      return kappa_cmd + self._correction
 
     if src != self._src:
       # blendful and the local estimator both report a position error in metres,
@@ -310,7 +346,8 @@ class LaneCenterTrim:
     base_trust = self._trust if self._src_trust is None else self._src_trust
     trust_eff = max(base_trust, _CURVE_TRUST_FLOOR * g, self.trust_floor)
     authority = float(np.clip(gain, 0.0, 1.0)) * speed_factor * trust_eff
-    target = float(np.clip(raw, -_MAX_RAW_CORRECTION, _MAX_RAW_CORRECTION)) * authority
+    raw_lim = _MAX_RAW_CORRECTION + _CURVE_RAW_BOOST * float(self._bend.g_boost)
+    target = float(np.clip(raw, -raw_lim, raw_lim)) * authority
 
     # Never let the trim push total lateral acceleration past the budget the
     # speed planner is already using. Note this can be exactly zero when the plan
@@ -530,11 +567,13 @@ class LaneCenterTrim:
       lx, ly = left
       rx, ry = right
       xs = (0.0, lookahead)
+      width_jump = 0.0
 
       if good_l and good_r:
         lv = np.array([float(np.interp(x, lx, ly)) for x in xs])
         rv = np.array([float(np.interp(x, rx, ry)) for x in xs])
         width = float(np.clip(rv[1] - lv[1], *_WIDTH_CLIP))
+        width_jump = abs(width - self._lane_width)
         if np.isfinite(width):
           a = 1.0 - np.exp(-dt / _WIDTH_LEARN_TAU_S)
           self._lane_width = float(a * width + (1.0 - a) * self._lane_width)
@@ -554,11 +593,41 @@ class LaneCenterTrim:
       if not np.isfinite(centers).all():
         return 0.0, 0.0, 0.0
 
+      # [FORD_LCT_ROBUST_20261220] reject a lane-pair re-association jump.
+      # A real lane change is smooth or flagged by lane_change; a +-1.2 m step
+      # in one frame (0.05 s) while the car is near a dashed line is the model
+      # flipping to the adjacent lane.  Hold off for _LANE_JUMP_HOLD_S so the
+      # trim fades its old correction instead of steering across the line.
+      suspect = False
+      if self._prev_center0 is not None:
+        jump = abs(float(centers[0]) - self._prev_center0)
+        std_min = min(float(stds[1]), float(stds[2]))
+        thresh = _LANE_JUMP_GUARD_M if std_min <= _LANE_STD_SUSPECT else _LANE_JUMP_GUARD_TAU_M
+        if jump > thresh:
+          suspect = True
+        elif good_l and good_r and width_jump > _WIDTH_JUMP_M:
+          suspect = True
+      if suspect:
+        if self._jump_hold_until <= 0.0:
+          self._jump_hold_until = self._time_s + _LANE_JUMP_HOLD_S
+          return 0.0, 0.0, 0.0
+        if self._time_s < self._jump_hold_until:
+          return 0.0, 0.0, 0.0
+        # hold expired: accept the persistent new lane pair
+        self._jump_hold_until = 0.0
+      else:
+        self._jump_hold_until = 0.0
+      self._prev_center0 = float(centers[0])
+
       width_tol = float(np.clip(interp(self._lane_width, _WIDTH_TOLERANCE_BP,
                                        _WIDTH_TOLERANCE_V), 0.0, 1.0))
       q *= width_tol
+      q = float(np.clip(q, 0.0, 1.0))
+      # rate-limit trust acquisition so a re-locked lane pair cannot take full
+      # authority on its first high-probability frame
+      q = min(q, self._trust + dt / _TRUST_RISE_TAU_S)
       release = float(np.exp(-dt / _TRUST_RELEASE_TAU_S))
-      self._trust = max(float(np.clip(q, 0.0, 1.0)), self._trust * release)
+      self._trust = max(q, self._trust * release)
       return float(self._trust), float(centers[1]), float(centers[0])
     except (AttributeError, IndexError, TypeError, ValueError):
       return 0.0, 0.0, 0.0

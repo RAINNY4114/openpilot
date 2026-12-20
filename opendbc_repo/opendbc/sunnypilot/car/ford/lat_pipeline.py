@@ -62,7 +62,10 @@ _MODEL_T_S = 0.30          # model lookahead the bend estimate is read at
 _GATE_TAU_S = 0.6          # confirmed-bend smoothing for the authority gate
 
 INSET_GATE_BP = (0.0005, 0.0025)   # |k_model| -> near-field inset authority
-BOOST_GATE_BP = (0.0025, 0.0080)   # |k_model| -> LCT authority boost
+# [FORD_BEND_ACTION_20261220] was (0.0025, 0.0080): with the action-head
+# curvature used as k_model, 0.0025 never opened on 22 m/s gentle bends
+# (|k| ~1.0-2.5e-3, 0.5-1.2 m/s^2) even though LCT/inset were needed.
+BOOST_GATE_BP = (0.0010, 0.0035)   # |k_model| -> LCT authority boost
 VLT_GATE_BP = (0.0050, 0.0200)     # |k_plan|  -> VLT hands back (1 = hand back)
 
 _CURVE_BIAS_KREF = 0.0008          # |k| at which the open-loop inset is full
@@ -103,16 +106,33 @@ class BendState:
 
   @staticmethod
   def model_curvature(model, v_ego: float, t_s: float = _MODEL_T_S) -> float:
-    """|curvature| the world model predicts t_s ahead, 0.0 if unavailable."""
-    if model is None or _T_IDXS is None:
+    """|curvature| the world model predicts t_s ahead, 0.0 if unavailable.
+
+    [FORD_BEND_ACTION_20261220] The plan-path orientationRate alone badly
+    under-reports high-speed gentle bends: on seg16 (22 m/s tunnel) it is only
+    ~0.33x the model action's desired curvature (median 0.46e-3 vs 1.72e-3),
+    which kept g_inset/g_boost/curve_model shut.  Use the larger of the plan
+    prediction and the model action demand, so bend gates follow what the
+    model actually asks the car to do.
+    """
+    if model is None:
       return 0.0
+    k_pred = 0.0
+    if _T_IDXS is not None:
+      try:
+        rates = np.asarray(model.orientationRate.z, dtype=float)
+        if rates.size == _T_IDXS.size and np.isfinite(rates).all():
+          k_pred = abs(float(np.interp(t_s, _T_IDXS, rates))) / max(float(v_ego), 0.1)
+      except (AttributeError, IndexError, TypeError, ValueError):
+        k_pred = 0.0
+    k_act = 0.0
     try:
-      rates = np.asarray(model.orientationRate.z, dtype=float)
-      if rates.size != _T_IDXS.size or not np.isfinite(rates).all():
-        return 0.0
-      return abs(float(np.interp(t_s, _T_IDXS, rates))) / max(float(v_ego), 0.1)
-    except (AttributeError, IndexError, TypeError, ValueError):
-      return 0.0
+      k_act = abs(float(model.action.desiredCurvature))
+    except (AttributeError, TypeError, ValueError):
+      k_act = 0.0
+    if not np.isfinite(k_act):
+      k_act = 0.0
+    return max(k_pred, k_act)
 
   def update(self, k_plan: float, k_model: float, v_ego: float, dt: float) -> None:
     self.k_plan = float(k_plan)
