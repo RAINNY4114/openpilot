@@ -1,3 +1,5 @@
+import time
+
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
@@ -11,8 +13,17 @@ ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
 TransmissionType = structs.CarParams.TransmissionType
 
+# [FORD_ACC_FAULT_COLDSTART_20261220] Grace window (seconds from the first
+# carState frame) for the PCM's post-ignition ACC self-test, which reports
+# CcStat_D_Actl=1 (Denied) until ~13.5 s after boot on Explorer MK6.
+ACC_FAULT_COLDSTART_GRACE_SEC = 20.0
+
 
 class CarState(CarStateBase, MadsCarState):
+  # [FORD_ACC_FAULT_COLDSTART_20261220] cold-start accFaulted debounce state
+  _acc_fault_grace_until: float | None = None
+  _acc_available_seen: bool = False
+
   def __init__(self, CP, CP_SP):
     CarStateBase.__init__(self, CP, CP_SP)
     MadsCarState.__init__(self, CP, CP_SP)
@@ -78,7 +89,18 @@ class CarState(CarStateBase, MadsCarState):
     ret.cruiseState.available = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (3, 4, 5)
     ret.cruiseState.nonAdaptive = cp.vl["Cluster_Info1_FD1"]["AccEnbl_B_RqDrv"] == 0
     ret.cruiseState.standstill = cp.vl["EngBrakeData"]["AccStopMde_D_Rq"] == 3
-    ret.accFaulted = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (1, 2)
+    # [FORD_ACC_FAULT_COLDSTART_20261220] The PCM reports CcStat_D_Actl=1 (Denied)
+    # while its ACC self-test runs right after ignition (measured ~2.2-13.5 s from
+    # boot). That is not a fault: mask it until ACC has been seen available once,
+    # or until the cold-start grace window expires so a real fault still surfaces.
+    if ret.cruiseState.available:
+      self._acc_available_seen = True
+    now = time.monotonic()
+    if self._acc_fault_grace_until is None:
+      self._acc_fault_grace_until = now + ACC_FAULT_COLDSTART_GRACE_SEC
+    ret.accFaulted = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (1, 2) and (
+      self._acc_available_seen or now >= self._acc_fault_grace_until
+    )
 
     if not self.CP.openpilotLongitudinalControl:
       ret.accFaulted = (

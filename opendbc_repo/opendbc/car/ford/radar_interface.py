@@ -22,6 +22,12 @@ RADAR_LOSS_PARAM = "dp_radar_loss_no_disable"
 RADAR_LOSS_PARAM_DIRS = ("/data/ford_params", "/dev/shm/params", "/data/params/d")
 _RADAR_LOSS_REFRESH_SEC = 2.0
 
+# [FORD_RADAR_TEMP_DEBOUNCE_20261220] C3X CAN1 sees short hardware error bursts
+# (form/stuff errors, MRR frames missing for ~0.3-0.6 s) that used to raise a
+# 2 s "Radar Temporarily Unavailable" alert. Require the loss to persist before
+# reporting radarUnavailableTemporary.
+RADAR_TEMP_UNAVAILABLE_DEBOUNCE_SEC = 1.0
+
 _radar_loss_cache = {"t": -1e9, "v": False}
 
 def _radar_loss_no_disable():
@@ -520,6 +526,11 @@ class RadarInterface(RadarInterfaceBase):
     self.radar_unavailable_cnt = 0
     self.prev_headerScanIndex = 0
 
+    # [FORD_RADAR_TEMP_DEBOUNCE_20261220] debounce state for temporary radar loss
+    self.can_invalid_since: float | None = None
+    self.scan_bad_since: float | None = None
+    self.scan_bad_latched = False
+
     self.v_ego: float | None = None
 
     self.mr76_objects: dict[
@@ -651,12 +662,20 @@ class RadarInterface(RadarInterfaceBase):
 
     if not self.rcp.can_valid:
       if _radar_loss_no_disable():
-        ret.errors.radarUnavailableTemporary = True
+        # [FORD_RADAR_TEMP_DEBOUNCE_20261220] only flag temporary unavailability
+        # once the CAN loss has persisted; short CAN1 error bursts stay silent
+        if self.can_invalid_since is None:
+          self.can_invalid_since = time.monotonic()
+        if time.monotonic() - self.can_invalid_since >= RADAR_TEMP_UNAVAILABLE_DEBOUNCE_SEC:
+          ret.errors.radarUnavailableTemporary = True
         self.pts.clear()
         self.points.clear()
         self.clusters.clear()
       else:
+        self.can_invalid_since = None
         ret.errors.canError = True
+    else:
+      self.can_invalid_since = None
 
     if self.radar == RADAR.DELPHI_ESR:
 
@@ -1359,31 +1378,40 @@ class RadarInterface(RadarInterfaceBase):
       and self.v_ego < MRR_SCAN_MIN_VEGO
     )
 
-    if _standstill:
+    now = time.monotonic()
 
-      self.radar_unavailable_cnt = 0
-
-    elif (
+    if _standstill or (
       (
         self.prev_headerScanIndex
         + 1
       ) % 4
-      != headerScanIndex
+      == headerScanIndex
     ):
 
-      self.radar_unavailable_cnt += 1
+      self.radar_unavailable_cnt = 0
+      self.scan_bad_since = None
+      self.scan_bad_latched = False
 
     else:
 
-      self.radar_unavailable_cnt = 0
+      self.radar_unavailable_cnt += 1
+      if self.scan_bad_since is None:
+        self.scan_bad_since = now
+      # [FORD_RADAR_TEMP_DEBOUNCE_20261220] require a few bad indices AND a
+      # sustained loss before latching temporary unavailability
+      if (
+        self.radar_unavailable_cnt
+        >= 5
+        and now - self.scan_bad_since >= RADAR_TEMP_UNAVAILABLE_DEBOUNCE_SEC
+      ):
+        self.scan_bad_latched = True
 
     self.prev_headerScanIndex = (
       headerScanIndex
     )
 
     if (
-      self.radar_unavailable_cnt
-      >= 5
+      self.scan_bad_latched
     ):
 
       self.pts.clear()
@@ -1394,11 +1422,8 @@ class RadarInterface(RadarInterfaceBase):
         True
       )
 
-      # Never latch. A single burst of out-of-order scan indices used to
-      # keep radarUnavailableTemporary True every frame for tens of seconds.
-      # Reset so recovery only requires fresh consecutive indices.
-      self.radar_unavailable_cnt = 0
-
+      # Hold the error only while the scan indices stay out of order; a single
+      # fresh consecutive index unlatches immediately (never latches forever).
       return True
 
     if headerScanIndex not in (
