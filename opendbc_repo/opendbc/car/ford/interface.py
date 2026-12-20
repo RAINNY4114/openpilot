@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 from opendbc.car import Bus, get_safety_config, structs
 from opendbc.car.carlog import carlog
@@ -10,6 +12,26 @@ from opendbc.car.ford.values import CarControllerParams, DBC, Ecu, FordFlags, RA
 from opendbc.car.interfaces import CarInterfaceBase
 
 TransmissionType = structs.CarParams.TransmissionType
+
+# [APA port] fork param dirs (same lookup order as fordcan._dp_read_int)
+_APA_PARAM_DIRS = ("/data/ford_params", "/dev/shm/params", "/data/params/d")
+
+
+def _apa_enabled() -> bool:
+  """Opt-in switch for the `apa` branch port (RAINNY4114/opendbc-sunnypilot).
+
+  /data/ford_params/dp_ford_apa_enable == 1 enables the ParkAid_Data (0x3A8)
+  angle path: FordFlags.APA + FordSafetyFlags.APA, carstate APA signals and
+  CarController.apa_update(). Absent or 0 (default) leaves the stock lateral
+  path completely unchanged.
+  """
+  for d in _APA_PARAM_DIRS:
+    try:
+      with open(os.path.join(d, "dp_ford_apa_enable"), "r") as f:
+        return int(float(f.read().strip())) == 1
+    except (OSError, ValueError):
+      continue
+  return False
 
 
 class CarInterface(CarInterfaceBase):
@@ -59,6 +81,11 @@ class CarInterface(CarInterfaceBase):
     if alpha_long or not ret.radarUnavailable:
       ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.LONG_CONTROL.value
       ret.openpilotLongitudinalControl = True
+
+    # [APA port] opt-in Active Park Assist angle path (branch `apa`)
+    if _apa_enabled():
+      ret.flags |= FordFlags.APA.value
+      ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.APA.value
 
     if ret.flags & FordFlags.CANFD:
       ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.CANFD.value

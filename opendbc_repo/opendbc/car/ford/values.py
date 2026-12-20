@@ -37,6 +37,19 @@ class CarControllerParams:
   MIN_GAS = -0.5
   INACTIVE_GAS = -5.0
 
+  # [APA port] Active Park Assist angle / rate tables, ported verbatim from
+  # RAINNY4114/opendbc-sunnypilot branch `apa` (values from phoenixpilot 0.8.0).
+  #   APA_ANGLE_MAX_*   : speed-scheduled max steering wheel angle (deg)
+  #   APA_ANGLE_DELTA_* : allowed angle change per 20 ms frame (deg)
+  #       V  = windup   (same sign, |target| growing)
+  #       VU = unwind   (returning to centre / reversing)
+  APA_ANGLE_MAX_BP = [0., 11., 36.]
+  APA_ANGLE_MAX_V = [410., 25., 15.]
+  APA_ANGLE_DELTA_BP = [0., 5., 15.]
+  APA_ANGLE_DELTA_V = [5., .8, .15]     # windup
+  APA_ANGLE_DELTA_VU = [5., 3.5, 0.4]   # unwind
+  APA_STEER_STEP = 2                     # 50Hz
+
   def __init__(self, CP):
     pass
 
@@ -44,6 +57,7 @@ class CarControllerParams:
 class FordSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   CANFD = 2
+  APA = 4  # [APA port] allow ParkAid_Data TX on the main bus (ford.h FORD_APA_TX_MSGS)
 
 
 class FordFlags(IntFlag):
@@ -52,6 +66,9 @@ class FordFlags(IntFlag):
 
   # Static flags
   CANFD = 1
+  # [APA port] Active Park Assist: angle-based steering via ParkAid_Data.
+  # NOTE: upstream `apa` uses 2, which collides with HAS_BSM on this fork -> 4.
+  APA = 4
 
 
 class RADAR:

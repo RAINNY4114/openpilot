@@ -17,6 +17,7 @@
 #define FORD_LateralMotionControl  0x3D3U   // TX by OP, Lateral Control message
 #define FORD_LateralMotionControl2 0x3D6U   // TX by OP, alternate Lateral Control message
 #define FORD_IPMA_Data             0x3D8U   // TX by OP, IPMA and LKAS user interface
+#define FORD_ParkAid_Data          0x3A8U   // [APA port] TX by OP, APA steering angle request (main bus on this device)
 
 // CAN bus numbers.
 #define FORD_MAIN_BUS 0U
@@ -204,7 +205,10 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     // if cancel button is pressed when cruise isn't engaged.
     const bool cancel_violation = GET_BIT(msg, 8U) && !safety.cruise_engaged_prev;   // Signal: CcAslButtnCnclPress (cancel)
     const bool resume_violation = GET_BIT(msg, 25U) && !safety.controls_allowed;     // Signal: CcAsllButtnResPress (resume)
-    bool violation = cancel_violation || resume_violation;
+    // BluePilot ICBM P0F: ICBM's set-speed presses only while controls are allowed
+    const bool set_inc_violation = GET_BIT(msg, 27U) && !safety.controls_allowed;    // Signal: CcAslButtnSetIncPress (set +)
+    const bool set_dec_violation = GET_BIT(msg, 28U) && !safety.controls_allowed;    // Signal: CcAslButtnSetDecPress (set -)
+    bool violation = cancel_violation || resume_violation || set_inc_violation || set_dec_violation;
 
     if (violation) {
       tx = false;
@@ -313,11 +317,28 @@ static safety_config ford_init(uint16_t param) {
     {FORD_LateralMotionControl, 0, 8, .check_relay = true},
   };
 
+  // [APA port] Active Park Assist TX whitelist, ported from
+  // RAINNY4114/opendbc-sunnypilot branch `apa`. Upstream sends ParkAid_Data on
+  // the camera bus (2); on this device 0x3A8 lives on the MAIN bus (0) —
+  // carstate reads ParkAid_Data from Bus.pt / CanBus.main — so TX on bus 0.
+  static const CanMsg FORD_APA_TX_MSGS[] = {
+    {FORD_Steering_Data_FD1, 0, 8, .check_relay = false},
+    {FORD_Steering_Data_FD1, 2, 8, .check_relay = false},
+    {FORD_ACCDATA_3, 0, 8, .check_relay = true},
+    {FORD_IPMA_Data, 0, 8, .check_relay = true},
+    {FORD_ACCDATA, 0, 8, .check_relay = true},
+    {FORD_ParkAid_Data, 0, 8, .check_relay = true},
+  };
+
   const uint16_t FORD_PARAM_CANFD = 2;
+  const uint16_t FORD_PARAM_APA = 4;
   const bool ford_canfd = GET_FLAG(param, FORD_PARAM_CANFD);
+  const bool ford_apa = GET_FLAG(param, FORD_PARAM_APA);
 
   safety_config ret;
-  if (ford_canfd) {
+  if (ford_apa) {
+    ret = BUILD_SAFETY_CFG(ford_rx_checks, FORD_APA_TX_MSGS);
+  } else if (ford_canfd) {
     ret = BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_STOCK_TX_MSGS);
 #ifdef ALLOW_DEBUG
     const uint16_t FORD_PARAM_LONGITUDINAL = 1;

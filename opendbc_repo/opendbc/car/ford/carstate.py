@@ -36,6 +36,11 @@ class CarState(CarStateBase, MadsCarState):
     self.distance_button = 0
     self.lc_button = 0
 
+    # [APA port] Active Park Assist state — only populated when FordFlags.APA is set
+    self.apa_handshake = 0   # SAPPAngleControlStat1: 0=Closed, 1=Open, 2=Active, 3=Fault
+    self.apa_sys_stat = 0    # ApaSys_D_Stat: 0=Null, 1=Off, 2=On, 3=Overspeed, 4=ApaCancelled, 5=NotAccessible, 6=Finished, 7=Faulty
+    self.apa_angle_stat = 0  # EPASExtAngleStatReq: 0=NoRequest, 1=Request
+
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
     cp_cam = can_parsers[Bus.cam]
@@ -199,6 +204,14 @@ class CarState(CarStateBase, MadsCarState):
                 continue
       except Exception:
         pass
+
+    # [APA port] Active Park Assist state (ported from branch `apa`).
+    # Our ParkAid_Data is a real RX frame on the main bus (already read above for
+    # ExtSteeringAngleReq2), so no extra parser entry / ignore_alive is needed.
+    if self.CP.flags & FordFlags.APA:
+      self.apa_handshake = cp.vl["EPAS_INFO"]["SAPPAngleControlStat1"]
+      self.apa_sys_stat = cp.vl["ParkAid_Data"]["ApaSys_D_Stat"]
+      self.apa_angle_stat = cp.vl["ParkAid_Data"]["EPASExtAngleStatReq"]
 
     self.buttons_stock_values = cp.vl["Steering_Data_FD1"]
     self.acc_tja_status_stock_values = cp_cam.vl["ACCDATA_3"]

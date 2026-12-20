@@ -335,11 +335,13 @@ def create_button_msg(packer, bus: int, stock_values: dict, cancel=False, resume
     "CcAslButtnCnclPress": 1 if cancel else 0,      # CC cancel button
     "CcAsllButtnResPress": 1 if resume else 0,      # CC resume button
     "TjaButtnOnOffPress": 1 if tja_toggle else 0,   # LCA/TJA toggle button
+    # BluePilot ICBM P0: never echo driver-held Set+/Set- bits; only ICBM may set them below.
+    # panda rejects cancel/resume frames that still carry a Set bit while controls aren't allowed.
+    "CcAslButtnSetIncPress": 0,
+    "CcAslButtnSetDecPress": 0,
   })
 
   if icbm_button is not None:
-    values["CcAslButtnSetIncPress"] = 0
-    values["CcAslButtnSetDecPress"] = 0
     values[icbm_button] = 1
 
   return packer.make_can_msg("Steering_Data_FD1", bus, values)
@@ -366,3 +368,34 @@ def ford_checksum(address: int, sig, d: bytearray) -> int:
     value = field.get_raw_value(d)
     checksum += value + (value >> 8)
   return ~checksum & 0xFF
+
+
+def create_apa_command(packer, CAN: CanBus, apply_angle: float, angle_req: bool,
+                       sapp_config: int, sapp_action: int, sapp_chime: int = 0):
+  """
+  Creates CAN message for Ford Active Park Assist angle command.
+
+  Ported from RAINNY4114/opendbc-sunnypilot branch `apa`
+  (opendbc/car/ford/fordcan.py::create_apa_command).
+
+  ParkAid_Data (0x3A8): the `apa` branch sends it on the camera bus because its
+  Transit MK5 reference implementation did. On this device 0x3A8 is on the MAIN
+  bus (carstate already reads ParkAid_Data from Bus.pt), so we keep CAN.main.
+
+  Args:
+    apply_angle: desired wheel angle in degrees (rate-limited upstream)
+    angle_req: EPASExtAngleStatReq (1=Request, 0=NoRequest)
+    sapp_config: SAPPStatusCoding — handshake coding (see carcontroller state machine)
+    sapp_action: ApaSys_D_Stat — 0..7
+    sapp_chime: ApaChime_D_Rq — 0..7
+
+  Frequency: 50Hz (APA_STEER_STEP=2). Bus: main (0).
+  """
+  values = {
+    "ApaSys_D_Stat": sapp_action,
+    "EPASExtAngleStatReq": 1 if angle_req else 0,
+    "ExtSteeringAngleReq2": apply_angle,
+    "SAPPStatusCoding": sapp_config,
+    "ApaChime_D_Rq": sapp_chime,
+  }
+  return packer.make_can_msg("ParkAid_Data", CAN.main, values)
