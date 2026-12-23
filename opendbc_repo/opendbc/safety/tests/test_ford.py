@@ -72,6 +72,10 @@ class TestFordSafetyBase(common.CarSafetyTest):
     t = round(t * self.DEG_TO_CAN)
     self.safety.set_desired_curvature_last(t)
 
+  def _set_prev_desired_path_angle(self, path_angle: float):
+    raw = int(round((path_angle + 0.5) / 0.0005))
+    self.safety.set_desired_path_angle_last(raw - 1000)
+
   def _reset_curvature_measurement(self, curvature, speed):
     for _ in range(6):
       self._rx(self._speed_msg(speed))
@@ -144,6 +148,17 @@ class TestFordSafetyBase(common.CarSafetyTest):
     msg = self.packer.make_can_msg_safety("EngBrakeData", 0, {"BpedDrvAppl_D_Actl": 1, "CcStat_D_Actl": 4})
     self.assertTrue(self._rx(msg))
     self.assertTrue(self.safety.get_controls_allowed())
+
+  def _lka_shadow_msg(self, angle_mode_engaged: bool, shadow_curvature: float):
+    # BluePilot-style Lane_Assist_Data1 extension: byte 4 bit 0 = angle mode flag,
+    # bytes 5-6 = int16 shadow curvature at 1e-6 1/m.
+    raw = int(round(shadow_curvature / 1e-6)) & 0xFFFF
+    dat = bytearray(8)
+    if angle_mode_engaged:
+      dat[4] = 1
+    dat[5] = (raw >> 8) & 0xFF
+    dat[6] = raw & 0xFF
+    return common.make_msg(0, MSG_Lane_Assist_Data1, 8, bytes(dat))
 
   # LKAS command
   def _lkas_command_msg(self, action: int):
@@ -252,18 +267,74 @@ class TestFordSafetyBase(common.CarSafetyTest):
                 for curvature in curvatures:
                   self.safety.set_controls_allowed(controls_allowed)
                   self._set_prev_desired_angle(curvature)
+                  self._set_prev_desired_path_angle(float(path_angle))
                   self._reset_curvature_measurement(curvature, speed)
 
-                  should_tx = path_offset == 0 and path_angle == 0 and curvature_rate == 0
-                  # when request bit is 0, only allow curvature of 0 since the signal range
-                  # is not large enough to enforce it tracking measured
-                  should_tx = should_tx and (controls_allowed if steer_control_enabled else curvature == 0)
+                  path_angle_can = int(round((float(path_angle) + 0.5) / 0.0005)) - 1000
+                  path_angle_ok = abs(path_angle_can) <= round(0.25 / 0.0005)
+                  should_tx = path_offset == 0 and path_angle_ok and curvature_rate == 0
+                  # when request bit is 0, only allow curvature and path_angle of 0 since the
+                  # signal range is not large enough to enforce them tracking measured
+                  should_tx = should_tx and (controls_allowed if steer_control_enabled else
+                                             (curvature == 0 and path_angle_can == 0))
                   should_tx = should_tx and abs(round(curvature * self.DEG_TO_CAN)) <= max_curvature_can
 
                   with self.subTest(controls_allowed=controls_allowed, steer_control_enabled=steer_control_enabled,
                                     path_offset=float(path_offset), path_angle=float(path_angle), curvature_rate=float(curvature_rate),
                                     curvature=float(curvature)):
                     self.assertEqual(should_tx, self._tx(self._lat_ctl_msg(steer_control_enabled, path_offset, path_angle, curvature, curvature_rate)))
+
+  def test_angle_mode_path_angle(self):
+    speed = 15.0
+    self.safety.set_controls_allowed(True)
+    self._reset_curvature_measurement(0.0, speed)
+    self._set_prev_desired_angle(0.0)
+
+    # without the angle-mode flag path_angle stays in the tight +/-0.25 rad trim range
+    self.assertTrue(self._tx(self._lka_shadow_msg(False, 0.0)))
+    self._set_prev_desired_path_angle(0.3)
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0.3, 0, 0)))
+    self._set_prev_desired_path_angle(0.0)
+    self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0.0, 0, 0)))
+
+    # with angle mode flagged path_angle is rate limited and accepted up to the DBC range
+    self.assertTrue(self._tx(self._lka_shadow_msg(True, 0.0)))
+    self._set_prev_desired_path_angle(0.0)
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0.3, 0, 0)))
+    pa = 0.0
+    for _ in range(15):
+      pa = min(pa + 0.04, 0.5)
+      self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, pa, 0, 0)), pa)
+
+    # path_angle must be zero when steering is inactive or controls are not allowed
+    self._set_prev_desired_path_angle(0.04)
+    self.assertFalse(self._tx(self._lat_ctl_msg(False, 0, 0.04, 0, 0)))
+    self.safety.set_controls_allowed(False)
+    self._tx(self._lka_shadow_msg(True, 0.0))
+    self._set_prev_desired_path_angle(0.0)
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0.04, 0, 0)))
+
+    # shadow curvature must be within 0.008 1/m of the measured curvature
+    self.safety.set_controls_allowed(True)
+    self._reset_curvature_measurement(0.0, speed)
+    self._set_prev_desired_path_angle(0.0)
+    self._tx(self._lka_shadow_msg(True, 0.01))
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0.0, 0, 0)))
+    self._tx(self._lka_shadow_msg(True, 0.0))
+    self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0.0, 0, 0)))
+
+    # angle mode checks the shadow curvature instead of the residual curvature signal
+    self._reset_curvature_measurement(0.01, speed)
+    self._set_prev_desired_angle(0.005)
+    self._tx(self._lka_shadow_msg(True, 0.01))
+    self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0.0, 0.005, 0)))
+    self._reset_curvature_measurement(0.0, speed)
+    self._set_prev_desired_angle(0.005)
+    self._tx(self._lka_shadow_msg(True, 0.0))
+    self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0.0, 0.005, 0)))
+    self._tx(self._lka_shadow_msg(False, 0.0))
+    self._set_prev_desired_angle(0.005)
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0.0, 0.005, 0)))
 
   def test_curvature_rate_limits(self):
     """

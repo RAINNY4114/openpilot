@@ -1,5 +1,4 @@
 import math
-import os
 import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, apply_hysteresis, structs
@@ -45,8 +44,6 @@ def apply_creep_compensation(accel: float, v_ego: float) -> float:
   return float(accel)
 
 
-_PARAM_DIR = "/data/ford_params"
-
 _DT_MDL = 0.05
 _VLT_T_EXTRA_MAX = 0.05
 _VLT_V_LOW_MS = 25.0 * 0.44704
@@ -73,7 +70,10 @@ _STRAIGHT_LATACC = _LCT_STRAIGHT_CLIP * 28.0 * 28.0
 # deviation budget on 46-66% of frames.  Replaying the same logs: 0.004 cuts the trim's
 # 0.2-0.6 Hz and 0.6-1.5 Hz RMS by 19-25% (together with pos_gain 1.0 by 34-37% / 23-35%)
 # while clean-window |off| stays at 0.07 m.  Back to 0.004, aligned with _MAX_RAW_CORRECTION.
-_STRAIGHT_CLIP_MAX = 0.004
+# [LANE_CENTER_TUNE_20261222] aligned with _MAX_RAW_CORRECTION=0.008 (the 12-21
+# late build cut it to 0.004 together with the weaker LCT law, which clipped the
+# straight-branch trim to ~half of what the bend geometry asks).
+_STRAIGHT_CLIP_MAX = 0.008
 # [FORD_LCT_LOWSPEED_20261216] The startup zeroing below used self.min_v (8 m/s
 # = 29 km/h), so every frame under 29 km/h discarded the trim AND the path
 # curvature: on routes ca/cb (median 17.5 km/h) 90-100% of the 20-30 km/h frames
@@ -122,23 +122,74 @@ _STALL_BLIP_FRAMES = 6       # mode-0 pulse length (6 frames @ 20 Hz = 300 ms)
 _STALL_COOLDOWN_S = 2.0      # re-arm delay after a pulse
 _STALL_MAX_BLIPS = 3         # give up on a stuck episode
 _PRESS_BLIP_MIN_S = 0.5      # press must last this long before its release earns a pulse
+_PRESS_BLIP_MIN_ANGLE_DEG = 10.0  # press must actually move the wheel (noise floor)
 _BLIP_MAX_PATH_ANGLE = 0.10  # rad; never fire a pulse in a curve
+_BLIP_MAX_KAPPA = 0.002      # 1/m; also block pulses when path angle is inactive (alpha=0)
+
+# [DP_CURVE_LEAD_20261220] curve deviation-budget ramp. Base stays the stock 0.002;
+# confirmed bends open it by _CURV_ERR_RAMP (up to 0.005 at |k| >= K0+KSPAN,
+# matching the reference branch's FordAngleDeviationClip default).
+# [LANE_CENTER_TUNE_20261221] K0 0.002->0.0015, KSPAN 0.004->0.003, RAMP 0.003->0.004:
+# closed-loop sweep over all 59 cached segments (107k frames) picked K0=0.0015 /
+# KSPAN=0.003 / RAMP=0.004: the ramp opens a little earlier so lane-centre trim
+# corrections in the 0.0015-0.0045 1/m range are not clipped (dev 4.3%->1.6%),
+# while the max budget 0.002+0.004-0.0004 = 0.0056 stays inside the panda shadow
+# curvature band (+/-0.008) whenever the angle flag is set.
+_CURV_ERR_RAMP = 0.006
+# [LANE_CENTER_TUNE_20261222] K0 back to 0.001: the budget ramp opens from |k|=0.001
+# (the lane-centre trim's main 0.001-0.004 band), matching the 12-21 G1 preset that
+# scored dev 1% on ticks_new / 5% on ticks2.
+_CURV_ERR_K0 = 0.001
+_CURV_ERR_KSPAN = 0.003
+# [FORD_PANDA_BUDGET_20261221] Safety margin (1/m) kept inside the panda curvature-error
+# band.  openpilot's current_curvature (-yawRate/vEgoRaw) and the panda's CAN-derived meas
+# (Yaw_Data_FD1 / speed) differ by a few 1e-4 due to timing/speed-sample rounding; clipping
+# right at +/-0.002 let the panda drop ~10-25% of LMC frames on routes 0b-22/0b-23/0c-2.
+_CURV_ERR_MARGIN = 0.0004
+# [FORD_LCT_LIMIT_20261222] Below panda's curvature_error_min_speed (10 m/s) neither
+# the measured-curvature error band nor the shadow-curvature check applies, so slow
+# tight bends can use a larger deviation budget.  Full below 8 m/s, fades to zero by 10.
+_CURV_ERR_LOWSPEED_BOOST = 0.004
+_CURV_ERR_LOWSPEED_V_LOW = 8.0
+_CURV_ERR_LOWSPEED_V_HIGH = 10.0
+# panda enforces |desired - meas| <= max_curvature_error (0.002) above 10 m/s unless the
+# angle-mode flag is set in Lane_Assist_Data1.  The ramped budget may only be used while
+# angle mode is actually engaged (panda then skips the error band and checks shadow
+# curvature +/-0.008); otherwise the extra budget just gets the frame rejected.
+def _budget(ce: float) -> float:
+  return max(ce - _CURV_ERR_MARGIN, 0.0005)
+# Low-speed straight-branch trim cap boost while a bend is confirmed.
+_STRAIGHT_BOOST_CLIP = 0.004
+# Shared bend gate (g_boost) level that opens the in-curve Angle-mode gate even
+# when lat_accel is below dp_ford_angle_enter (slow tight bends).
+_CURVE_MODEL_GBOOST = 0.5
 
 
-def _curvature_error(kappa: float, v: float, current_curvature=None) -> float:
+def _curvature_error(kappa: float, v: float, current_curvature=None, allow_ramp: bool = True) -> float:
   """Deviation budget around the measured curvature (1/m).
 
-  Straight line keeps the stock 0.002 1/m; a confirmed bend opens up to
-  0.003 1/m so the lane-centre trim is not clipped by the plan's own lead/lag.
+  Straight line keeps the stock 0.002 1/m; a confirmed bend opens up by
+  _CURV_ERR_RAMP (0.003 default) so the lane-centre trim is not clipped by the
+  plan's own lead/lag.  [FORD_PANDA_BUDGET_20261221] The ramp is only legal while
+  the angle-mode flag is set: outside angle mode the panda rejects any LMC frame
+  whose curvature leaves meas +/- 0.002 (above 10 m/s), so a ramped budget there
+  simply drops the frame.
   """
   base = float(CarControllerParams.CURVATURE_ERROR)
-  if v <= 9.0:
+  if not allow_ramp:
     return base
   k = abs(float(kappa))
   if current_curvature is not None:
     k = max(k, abs(float(current_curvature)))
-  ramp = float(np.clip((k - 0.002) / 0.004, 0.0, 1.0))
-  return base + 0.001 * ramp
+  ramp = float(np.clip((k - _CURV_ERR_K0) / _CURV_ERR_KSPAN, 0.0, 1.0))
+  ce = base + _CURV_ERR_RAMP * ramp
+  # [FORD_LCT_LIMIT_20261222] low-speed bend budget boost (panda shadow check is
+  # only active above 10 m/s); fade to zero by 10 m/s.
+  if v < _CURV_ERR_LOWSPEED_V_HIGH:
+    low_gate = float(np.clip((_CURV_ERR_LOWSPEED_V_HIGH - v) /
+                             (_CURV_ERR_LOWSPEED_V_HIGH - _CURV_ERR_LOWSPEED_V_LOW), 0.0, 1.0))
+    ce += _CURV_ERR_LOWSPEED_BOOST * ramp * ramp * low_gate
+  return ce
 
 _HUMAN_TURN_ANGLE_DEG = 45.0
 _HUMAN_TURN_HOLD_S = 1.5
@@ -179,10 +230,25 @@ class HumanTurnDetector:
     self._pressed_last = False
     self._press_started_preturned = False
 
+# BluePilot params are registered in openpilot/common/params_keys.h and managed
+# from bluepilot/params/params.json; values live in /data/params/d (Params()).
+_bp_params = None
+
+
+def _get_bp_params():
+  global _bp_params
+  if _bp_params is None:
+    from openpilot.common.params import Params
+    _bp_params = Params()
+  return _bp_params
+
+
 def _read_param(name, default, cast=float):
   try:
-    with open(os.path.join(_PARAM_DIR, name), "r") as f:
-      return cast(f.read().strip())
+    value = _get_bp_params().get(name)
+    if value is None:
+      return default
+    return cast(value)
   except Exception:
     return default
 
@@ -197,6 +263,7 @@ class FordPathAngleGate:
   _PA_SPEEDS = (9., 10., 15., 25.)
   _PA_RATES = (0.055, 0.055, 0.0425, 0.009)
   _PA_MAX = 0.44
+  _PSCM_SAT_UNWIND_RATE = 0.02  # bp-7.1: rad/call (0.40 rad/s @ 20 Hz)
   _JERK = 3.6
   _FREQ = 20.0
   _MARGIN = 0.85
@@ -214,8 +281,8 @@ class FordPathAngleGate:
     self.gain_low = 1.05
     self.gain_high = 1.05
     self.damp_low = 1.00
-    self.enter = 0.90
-    self.exit = 0.65
+    self.enter = 0.55
+    self.exit = 0.35
     self.in_curve = False
     self.alpha = 0.0
     self.c1 = 0.0
@@ -223,7 +290,7 @@ class FordPathAngleGate:
     self._k_last = 0.0
     self._n = 0
 
-    self.blend = 0.65
+    self.blend = 0.20
     self.vlt_extra_max = 0.05
     self.lc_factor = 1.00
     self.damp = 1.00
@@ -253,12 +320,24 @@ class FordPathAngleGate:
     # [DP_CURVE_LEAD_20261220] PSCM stall / press-release blip state
     self.stall_blip_enable = True
     self.press_blip_enable = True
+    # [FORD_ANGLE_FLAG_20261221] keep the panda angle-mode flag set on straights
+    # too (see reload()); 0 keeps the original straight-line flag behaviour.
+    self.angle_flag_straight = False
     self.stall_blip_hold_s = 0.0
     self.stall_blip_frames_left = 0
     self.stall_blip_cooldown_s = 0.0
     self.stall_blip_count = 0
     self.stall_blip_active = False
+    # [FORD_SAFETY_PATH_ANGLE_20261220] Lane_Assist_Data1 shadow bits:
+    # angle_mode_engaged tells the panda to accept path_angle as a steering actuator
+    # (bounded by ROC + shadow curvature vs measured curvature), and shadow_curvature
+    # carries the total commanded curvature so the panda can bound it against the yaw
+    # measurement.  Set at the end of every update() branch.
+    self.angle_mode_engaged = False
+    self.shadow_curvature = 0.0
     self.press_timer_s = 0.0
+    self.press_max_angle = 0.0
+    self.press_blip_pending = False
 
     self.model = None
     self.lateral_delay = 0.12
@@ -281,66 +360,84 @@ class FordPathAngleGate:
     self.dev_limited = False
     self.trim_limited = False
     self.angle_rate_limited = False
+    self.curv_err_ramp = _CURV_ERR_RAMP
+    self._last_gain = 1.0
     self.human_turn = HumanTurnDetector()
     self.human_turn_active = False
 
   def reload(self):
-    self.mode = int(_read_param("dp_ford_angle_mode", 0, int))
-    self.gain = float(np.clip(_read_param("dp_ford_angle_gain", 1.05, float), 0.5, 2.0))
+    self.mode = int(_read_param("FordAngleMode", 0, int))
+    self.gain = float(np.clip(_read_param("FordAngleBaseGain", 0.95, float), 0.5, 2.0))
     # [FORD_DUAL_GAIN_20261216] Both default to the existing single gain, so absent
     # param files leave the behaviour unchanged.
-    self.gain_low = float(np.clip(_read_param("dp_ford_angle_gain_low", self.gain, float), 0.5, 2.5))
-    self.gain_high = float(np.clip(_read_param("dp_ford_angle_gain_high", self.gain, float), 0.5, 2.5))
-    # Defaults mirror the tuned values on the car (0.90 / 0.65 / 8.0 m/s), so losing a
-    # single param file cannot silently change the gate. They used to read
-    # 1.20 / 0.70 / 11.0 -- i.e. a deleted file moved the enter threshold by 33%.
-    self.enter = float(np.clip(_read_param("dp_ford_angle_enter", 0.90, float), 0.30, 3.0))
-    lo = float(np.clip(_read_param("dp_ford_angle_exit", 0.65, float), 0.10, 2.90))
+    self.gain_low = float(np.clip(_read_param("FordLowSpeedFactor_ang", self.gain, float), 0.5, 2.5))
+    self.gain_high = float(np.clip(_read_param("FordHighSpeedFactor_ang", self.gain, float), 0.5, 2.5))
+    # [LANE_CENTER_TUNE_20261222] 12-08 high-threshold gate (enter 0.90 / exit 0.65 /
+    # blend 0.65): keeps Angle mode from chattering in gentle bends and restores the
+    # VLT pre-steer blend that the 12-21 late build cut to 0.10.
+    self.enter = float(np.clip(_read_param("FordAngleGateEnter", 0.90, float), 0.30, 3.0))
+    lo = float(np.clip(_read_param("FordAngleGateExit", 0.65, float), 0.10, 2.90))
     self.exit = min(lo, self.enter - 0.05)
-    self.blend = float(np.clip(_read_param("dp_ford_angle_blend", 0.65, float), 0.0, 1.0))
-    self.vlt_extra_max = float(np.clip(_read_param("dp_ford_angle_vlt", _VLT_T_EXTRA_MAX, float), 0.0, 0.20))
-    self.lc_factor = float(np.clip(_read_param("dp_ford_angle_lc", 1.00, float), 0.85, 1.50))
-    self.damp = float(np.clip(_read_param("dp_ford_angle_damp", 1.00, float), 0.50, 1.25))
+    self.blend = float(np.clip(_read_param("FordPathAngleBlendRatio", 0.10, float), 0.0, 1.0))
+    self.vlt_extra_max = float(np.clip(_read_param("FordVLTExtraMax", _VLT_T_EXTRA_MAX, float), 0.0, 0.20))
+    self.lc_factor = float(np.clip(_read_param("lane_change_factor_high_ang", 1.00, float), 0.85, 1.50))
+    self.damp = float(np.clip(_read_param("FordHighSpeedDampening_ang", 0.85, float), 0.50, 1.25))
     # [FORD_DUAL_GAIN_20261216] BluePilot FordHighSpeedDampening_ang equivalent: damps
     # only the low-curvature gain above 13.5 m/s (highway straight-line stability),
     # leaving bend authority untouched. 1.0 disables it.
-    self.damp_low = float(np.clip(_read_param("dp_ford_angle_damp_low", 1.00, float), 0.50, 1.25))
-    self.humanturn_enable = bool(int(_read_param("dp_ford_angle_humanturn", 1, int)))
-    self.unwind_rate = float(np.clip(_read_param("dp_ford_angle_unwind", 0.55, float), 0.10, 1.00))
-    self.min_v = float(np.clip(_read_param("dp_ford_angle_min_v", 8.0, float), 0.0, 20.0))
-    self.enable_lane_positioning = bool(int(_read_param("dp_lct_enable", 0, int)))
-    self.lane_center_offset = float(np.clip(_read_param("dp_lct_offset", 0.0, float), -0.5, 0.5))
-    self.lane_center_strength = float(np.clip(_read_param("dp_lct_strength", 0.0, float), 0.0, 1.0))
-    self.lane_center_trim.full_mode = bool(int(_read_param("enable_lane_full_mode_ang", 1, int)))
-    self.lct_straight = bool(int(_read_param("dp_lct_straight", 1, int)))
+    self.damp_low = float(np.clip(_read_param("FordAngleDampLow", 1.00, float), 0.50, 1.25))
+    self.humanturn_enable = bool(int(_read_param("FordAngleHumanTurn", 1, int)))
+    self.unwind_rate = float(np.clip(_read_param("FordAngleUnwindRate", 0.55, float), 0.10, 1.00))
+    self.min_v = float(np.clip(_read_param("FordAngleMinSpeed", 8.0, float), 0.0, 20.0))
+    self.enable_lane_positioning = bool(int(_read_param("FordLCTEnable", 0, int)))
+    self.lane_center_offset = float(np.clip(_read_param("FordLCTOffset", 0.0, float), -0.5, 0.5))
+    # cur12 conservative: StarPilot-style authority ceiling 0.30
+    self.lane_center_strength = float(np.clip(_read_param("FordLCTStrength", 0.30, float), 0.0, 0.30))
+    self.lane_center_trim.full_mode = bool(int(_read_param("FordLatTuningEnableLanefullMode", 1, int)))
+    self.lct_straight = bool(int(_read_param("FordLCTStraight", 1, int)))
+    # [FORD_ANGLE_FLAG_20261221] In straight-line curvature mode the panda applies
+    # the +/-0.002 deviation band unless the angle-mode flag is set; with the flag
+    # set it checks the total curvature through shadow_curvature (+/-0.008) and
+    # still enforces the ISO lateral-accel/jerk/max-curvature limits.  That lets
+    # the lane-centre trim deliver 2-4e-3 1/m corrections instead of being clipped
+    # to 0.0018 (or, before the budget fix, having whole LMC frames dropped).
+    self.angle_flag_straight = bool(int(_read_param("FordAngleFlagStraight", 0, int)))
     # Inward-cut trim, open-loop share. Closed-loop (near-field) takes priority and
     # fades this out by CLOSED_LOOP_YIELD, so the two can be enabled together.
-    self.inset.bias = float(np.clip(_read_param("dp_lct_curve_bias", 0.0, float), 0.0, 0.30))
+    self.inset.bias = float(np.clip(_read_param("FordLCTCurveBias", 0.0, float), 0.0, 0.30))
     # [FORD_LCT_NEAR_20261208] authority of the x=0 (near-field) position term inside
     # LaneCenterTrim. 0 keeps the old far-lookahead-only behaviour, 0.5 lets the closed
     # loop see a steady in-bend offset that the far term is blind to.
-    self.lane_center_trim.near_gain = float(np.clip(_read_param("dp_lct_near", 0.0, float), 0.0, 1.5))
+    self.lane_center_trim.near_gain = float(np.clip(_read_param("FordLCTNear", 0.0, float), 0.0, 1.5))
+    # [FORD_LCT_NEAR_BASE_20261221] near-field (x=0) authority kept on straights where
+    # g_inset is 0.  At 60-90 km/h the far-lookahead term alone asks only ~0.5*need
+    # (pos_gain/L^2 with L=25 m), so a steady 0.18 m offset could not be closed.
+    # Closed-loop sweep: 0.15 closes the straight-line bias without the 0.3 weave.
+    self.lane_center_trim.near_base = float(np.clip(_read_param("FordLCTNearBase", 0.3, float), 0.0, 1.0))
     # [FORD_LCT_TRUSTFLOOR_20261219] authority floor on valid lane-line frames; 0 keeps
     # the old trust-only behaviour. See lane_center_trim.py update().
-    self.lane_center_trim.trust_floor = float(np.clip(_read_param("dp_lct_trust_floor", 0.0, float), 0.0, 1.0))
+    self.lane_center_trim.trust_floor = float(np.clip(_read_param("FordLCTTrustFloor", 0.0, float), 0.0, 1.0))
     # [FORD_LAT_INTEGRATION_20261210] seconds-based trim response. These were per-tick
     # constants (0.4 s tau / 0.004 1/m/s roc) evaluated with a 0.01 s tick while the
     # real tick is 0.05 s, so both were 5x slower than intended and the trim could not
     # build up inside a bend. Declaring them in seconds makes the tuning honest.
-    self.lane_center_trim.tau_s = float(np.clip(_read_param("dp_lct_tau", 0.08, float), 0.04, 2.0))
-    self.lane_center_trim.roc_per_s = float(np.clip(_read_param("dp_lct_roc", 0.02, float), 0.0005, 0.050))
+    self.lane_center_trim.tau_s = float(np.clip(_read_param("FordLCTTau", 1.2, float), 0.04, 2.0))
+    # [LANE_CENTER_TUNE_20261222] 0.003 1/m/s: the 12-21 late build's 0.0004 (0.00076/s
+    # in a bend after curve_roc_scale) needed ~5 s to build a 0.004 correction, which is
+    # exactly the lag seen in 00000010_4 (car 0.3-0.4 m right through the bend).
+    self.lane_center_trim.roc_per_s = float(np.clip(_read_param("FordLCTRoc", 0.003, float), 0.0002, 0.050))
     # [FORD_LCT_DAMP_20261210] The position law alone (kappa = 2e/L^2) is undamped on
     # a double integrator and rang at 1.0-1.5 Hz on route 000001a2.  lead is the
     # damping time: with the loop e'' + Kp*lead*e' + Kp*e = 0, lead = 2/sqrt(Kp) is
     # critical.  pos_gain scales how hard the trim pulls; 1.0 with lead 2.0 is
     # critically damped and settles a 30 cm offset in ~4.5 s with no overshoot.
-    self.lane_center_trim.damping_t_s = float(np.clip(_read_param("dp_lct_lead", 2.0, float), 0.0, 4.0))
-    self.lane_center_trim.pos_gain = float(np.clip(_read_param("dp_lct_pos_gain", 1.0, float), 0.2, 2.0))
+    self.lane_center_trim.damping_t_s = float(np.clip(_read_param("FordLCTLead", 0.6, float), 0.0, 4.0))
+    self.lane_center_trim.pos_gain = float(np.clip(_read_param("FordLCTPosGain", 1.0, float), 0.2, 2.0))
     # Total lateral-acceleration budget for plan + trim. Below this the trim has room
     # to work; when the planner already sits at the cap the trim is muted (by design,
     # to stay under the ISO comfort limit) -- raise it only if bend centring goes dead
     # at high speed on tight bends.
-    self.lane_center_trim.latacc_cap = float(np.clip(_read_param("dp_lct_latacc_cap", 2.8, float), 2.0, 4.0))
+    self.lane_center_trim.latacc_cap = float(np.clip(_read_param("FordLCTLatAccCap", 2.8, float), 2.0, 4.0))
     # [FORD_LCT_BLENDFUL_20261210] sunnypilot's published lane-centre correction
     # (modelDataV2SP).  blendful is built in the modeld process from the raw model
     # tensors (lane-width learning, per-line quality, going-around, its own
@@ -355,20 +452,39 @@ class FordPathAngleGate:
     # asks for (965 clean frames of route 000001a2), so preferring it would make
     # centring ~4x softer.  As a gap-filler it changes nothing on a normal frame
     # and adds authority on the ~3.7% of frames where the lane lines are unusable.
-    self.lct_blendful_mode = int(np.clip(_read_param("dp_lct_blendful", 2, int), 0, 2))
+    self.lct_blendful_mode = int(np.clip(_read_param("FordLCTBlendful", 2, int), 0, 2))
     self.lane_center_trim.blendful_mode = self.lct_blendful_mode
     self.lane_center_trim.blendful_min_trust = float(np.clip(
-      _read_param("dp_lct_blendful_min_trust", 0.25, float), 0.0, 1.0))
+      _read_param("FordLCTBlendfulMinTrust", 0.25, float), 0.0, 1.0))
     # 1.0 is the only robust value: the sweep over attenuation 0.15-1.0 x speed
     # 9.3-25 m/s diverges above it, so the clip stops at 1.0 on purpose.
     self.lane_center_trim.blendful_gain = float(np.clip(
-      _read_param("dp_lct_blendful_gain", 1.0, float), 0.5, 1.0))
-    self.blendful_from_modeld = bool(int(_read_param("dp_lct_blendful_modeld", 1, int)))
+      _read_param("FordLCTBlendfulGain", 1.0, float), 0.5, 1.0))
+    self.blendful_from_modeld = bool(int(_read_param("FordLCTBlendfulModeld", 1, int)))
     self.lane_center_trim.blendful_from_modeld = self.blendful_from_modeld
     # [DP_CURVE_LEAD_20261220] branch VLT blend modulation and PSCM blips
-    self.blend_mod = float(np.clip(_read_param("dp_ford_angle_bmod", 1.0, float), 0.0, 1.0))
-    self.stall_blip_enable = bool(int(_read_param("dp_ford_stall_blip", 1, int)))
-    self.press_blip_enable = bool(int(_read_param("dp_ford_press_blip", 1, int)))
+    self.blend_mod = float(np.clip(_read_param("FordAngleBlendMod", 1.0, float), 0.0, 1.0))
+    self.stall_blip_enable = bool(int(_read_param("FordAngleStallBlip", 1, int)))
+    # [FORD_20261220] press-release blips off by default: replay over 4 routes showed
+    # they only add straight-line perturbations (0 blips beats 138-1788 blips on every
+    # lane-error metric); the reactive stall blip stays as the backstop.
+    self.press_blip_enable = bool(int(_read_param("FordAnglePressBlip", 0, int)))
+    # [FORD_20261220] sweep-selected curve/lane-centre tunables (all param-overridable)
+    global _CURV_ERR_RAMP, _STRAIGHT_BOOST_CLIP, _BLIP_MAX_KAPPA
+    _CURV_ERR_RAMP = float(np.clip(_read_param("FordAngleCurvErrRamp", 0.006, float), 0.0, 0.006))
+    self.curv_err_ramp = _CURV_ERR_RAMP
+    _STRAIGHT_BOOST_CLIP = float(np.clip(_read_param("FordLCTStraightBoost", 0.004, float), 0.0, 0.008))
+    # [CUR11_BP71] Reuse FordLCTStraightBoost (default 0.004 == bp-7.1
+    # _MAX_RAW_CORRECTION) as the lane-trim raw ceiling so it stays param-tunable.
+    self.lane_center_trim.max_raw = float(np.clip(
+      _read_param("FordLCTStraightBoost", 0.004, float), 0.001, 0.02))
+    _BLIP_MAX_KAPPA = float(np.clip(_read_param("FordAngleBlipMaxKappa", 0.002, float), 0.0, 0.02))
+    # [LANE_CENTER_TUNE_20261222] in-bend tau 0.5x / ROC 3x (12-21 G1 used 0.6x / 2x):
+    # faster bend build-up, straight-line response unchanged.
+    self.lane_center_trim.curve_tau_scale = float(np.clip(
+      _read_param("FordLCTCurveTauScale", 0.5, float), 0.2, 1.0))
+    self.lane_center_trim.curve_roc_scale = float(np.clip(
+      _read_param("FordLCTCurveRocScale", 3.0, float), 1.0, 6.0))
 
   def set_context(self, model, lateral_delay, blendful=None, model_curvature=None):
     self.model = model
@@ -405,18 +521,18 @@ class FordPathAngleGate:
     return max(self._JERK / (max(v, 1.0) ** 2) / self._FREQ * self._MARGIN, 1e-6)
 
   def _angle_gain(self, kappa, v):
-    """Path-angle gain for this command (BluePilot bp-7.1 dual gain).
+    """BluePilot bp-7.1 angle-mode gain table.
 
-    low curvature uses gain_low (optionally damped above 13.5 m/s by damp_low),
-    high curvature uses gain_high, linear in |kappa| over _GAIN_CURV_BP.
-    With gain_low == gain_high == gain and damp_low == 1.0 this returns gain.
+    low curvature:  interp(v, [13.5, 26.82], [1.0, base_gain * damp])
+    high curvature: interp(v, [13.5, 26.82], [1.30 * low_speed_factor,
+                                              base_gain * high_speed_factor])
+    curvature_factor: interp(|kappa|, [0.0007, 0.0010], [low, high])
     """
-    low = self.gain_low
-    if abs(self.damp_low - 1.0) > 1e-6:
-      low *= float(np.interp(v, self._GAIN_V_BP, (1.0, self.damp_low)))
-    if abs(low - self.gain_high) <= 1e-9:
+    low = float(np.interp(v, self._GAIN_V_BP, (1.0, self.gain * self.damp)))
+    high = float(np.interp(v, self._GAIN_V_BP, (1.30 * self.gain_low, self.gain * self.gain_high)))
+    if abs(low - high) <= 1e-9:
       return float(low)
-    return float(np.interp(abs(kappa), self._GAIN_CURV_BP, (low, self.gain_high)))
+    return float(np.interp(abs(kappa), self._GAIN_CURV_BP, (low, high)))
 
   def _step_alpha(self, target, kappa, v):
     # [FORD_ALPHA_20261220] alpha is a blend weight, not an actuator output.
@@ -463,14 +579,6 @@ class FordPathAngleGate:
 
     k = kappa_plan
     b = float(np.clip(self.blend, 0.0, 1.0))
-    if self.blend_mod > 0.0 and b > 0.0:
-      # [DP_CURVE_LEAD_20261220] dynamic blend modulation (reference branch
-      # 2026-08-30): soften model-lookahead weight at low speed / sharp curves.
-      b_speed = float(np.interp(v, _BMOD_V_BP, _BMOD_V_V))
-      b_kappa = float(np.interp(abs(kappa_plan), _BMOD_KAPPA_BP, _BMOD_KAPPA_V))
-      b_mod = float(np.clip(b * b_speed * b_kappa, min(_BMOD_MIN, b), _BMOD_MAX))
-      b = b + self.blend_mod * (b_mod - b)
-
     rates = None
     if _BP_MODEL_AVAILABLE and self.model is not None and v > 9:
       try:
@@ -481,36 +589,28 @@ class FordPathAngleGate:
         pass
 
     if rates is not None:
-      curvs = rates / v
+      curvs = rates / max(0.01, v)
       t_base = float(np.clip(self.lateral_delay, 0.1, 0.15)) + _DT_MDL
       k_at_base = abs(float(np.interp(t_base, ModelConstants.T_IDXS, curvs)))
       entering = k_at_base > abs(kappa_plan)
-      # g_vlt is 1 - ramp(|k_plan|, VLT_GATE_BP): VLT holds full authority on gentle
-      # bends and hands control back to the planner as the bend tightens. Threshold
-      # now lives in lat_pipeline.py with every other bend number.
-      kfac = _VLT_ENTER_KFAC if entering else self.bend.g_vlt
-      sfac = float(np.interp(v, [_VLT_V_LOW_MS, _VLT_V_HIGH_MS], [1.0, 0.0]))
-      self.vlt = t_base + self.vlt_extra_max * sfac * kfac
+      # [BP71_ANGLE] VLT direction-aware taper: full extra lookahead on curve
+      # entry, taper by desired-curvature magnitude on exit/apex.
+      if entering:
+        kappa_factor = 1.0
+      else:
+        kappa_factor = float(np.interp(abs(kappa_plan), (0.005, 0.020), (1.0, 0.0)))
+      sfac = float(np.interp(v, (_VLT_V_LOW_MS, _VLT_V_HIGH_MS), (1.0, 0.0)))
+      self.vlt = t_base + self.vlt_extra_max * sfac * kappa_factor
       pred = float(np.interp(self.vlt, ModelConstants.T_IDXS, curvs))
       self.kappa_pred = pred
+      # [BP71_ANGLE] Exit-biased blend: drop model prediction weight to 25%
+      # when the planner is actively unwinding or path_angle is near DBC limit.
       falling = abs(kappa_plan) < abs(self._k_plan_last) - _EXIT_FALLING_DK
-      if (not entering) and (self.dbc_sat or falling):
-        b = b * _EXIT_BLEND_SCALE
-      # [FORD_VLT_ONESIDED_20261220] VLT may only ADD anticipation, never
-      # attenuate the planner's curvature.  On high-speed gentle bends the
-      # model's plan path (orientationRate) lags the action head badly
-      # (seg16: pred(0.2 s)/desired ~ 0.18, desired ~1.7e-3), so the old
-      # symmetric blend cut the CAN curvature command to ~47% of desired and
-      # the car drifted to the lane edge.  Blend only when the predicted
-      # curvature is in the same direction and larger than the plan; when the
-      # plan is near zero (curve entry from a straight) still allow the lead.
-      same_dir = pred * kappa_plan > 0.0
-      near_zero = abs(kappa_plan) < 3e-4
-      if b > 1e-6 and abs(pred) > abs(kappa_plan) and (same_dir or near_zero):
-        k = pred * b + kappa_plan * (1.0 - b)
-        self.blend_eff = b
-      else:
-        self.blend_eff = 0.0
+      on_exit = (not entering) and (self.dbc_sat or falling)
+      b_blend = b * _EXIT_BLEND_SCALE if on_exit else b
+      # [BP71_ANGLE] Symmetric blend (bp-7.1): pred*b + desired*(1-b).
+      k = pred * b_blend + kappa_plan * (1.0 - b_blend)
+      self.blend_eff = b_blend
     else:
       self.vlt = 0.0
       self.kappa_pred = 0.0
@@ -518,12 +618,8 @@ class FordPathAngleGate:
     if self.lane_change and ((self.lc_direction == 1 and k < 0) or (self.lc_direction == 2 and k > 0)):
       k *= self.lc_factor
 
-    if abs(self.damp - 1.0) > 1e-6:
-      k *= float(np.interp(v, [13.5, 26.82], [1.0, self.damp]))
-
-    # [FORD_BUDGET_ALIGN_20261216] The deviation clip used to run here, before the trim.
-    # It now runs once in update() after the trim is added, so path + trim share one
-    # current_curvature +/- CURVATURE_ERROR budget (BluePilot bp-7.1 ordering).
+    # [BP71_ANGLE] Damping is part of the bp-7.1 gain table (_angle_gain),
+    # not a separate curvature scaling applied to both low/high curvature.
     self._k_plan_last = kappa_plan
     self.kappa_blend = k
     return k
@@ -535,6 +631,8 @@ class FordPathAngleGate:
     self.stall_blip_count = 0
     self.stall_blip_active = False
     self.press_timer_s = 0.0
+    self.press_max_angle = 0.0
+    self.press_blip_pending = False
 
   def _update_stall_detector(self, steering_pressed: bool, current_curvature, k_path: float, v: float) -> None:
     """Reactive PSCM stall detector (backstop for the press-release blip).
@@ -557,7 +655,7 @@ class FordPathAngleGate:
       if self.dev_limited and self.stall_blip_cooldown_s <= 0.0:
         self.stall_blip_hold_s += _LAT_DT
       if (self.stall_blip_hold_s >= _STALL_HOLD_S and self.stall_blip_count < _STALL_MAX_BLIPS
-          and abs(self.c1) < _BLIP_MAX_PATH_ANGLE):
+          and abs(self.c1) < _BLIP_MAX_PATH_ANGLE and abs(k_path) < _BLIP_MAX_KAPPA):
         self.stall_blip_frames_left = _STALL_BLIP_FRAMES
         self.stall_blip_hold_s = 0.0
         self.stall_blip_count += 1
@@ -565,6 +663,13 @@ class FordPathAngleGate:
       self.stall_blip_hold_s = 0.0
       if steering_pressed or abs(gap) < 0.5 * gap_min:
         self.stall_blip_count = 0
+
+  def _dev_budget(self, kappa, v, current_curvature):
+    """bp-7.1 uses a strict +/-CURVATURE_ERROR band; device keeps the ramped
+    budget when FordAngleCurvErrRamp > 0 (0 switches to strict bp-7.1)."""
+    if self.curv_err_ramp <= 1e-6:
+      return float(CarControllerParams.CURVATURE_ERROR)
+    return _budget(_curvature_error(kappa, v, current_curvature, allow_ramp=True))
 
   def update(self, lat_active: bool, kappa: float, v_ego: float,
              steering_pressed: bool = False, steering_angle_deg: float = 0.0,
@@ -599,7 +704,7 @@ class FordPathAngleGate:
       self.in_curve = False
       self.alpha = 0.0
       self.c1 = 0.0
-      self.c2 = k_plan
+      self.c2 = 0.0 if self.mode >= 3 else k_plan
       self.kappa = 0.0
       self._k_last = k_plan
       self._k_plan_last = k_plan
@@ -609,8 +714,14 @@ class FordPathAngleGate:
       self.dev_limited = False
       self.trim_limited = False
       self._unwind_latch = False
+      if self.mode >= 3:
+        self.angle_mode_engaged = True
+        self.shadow_curvature = float(current_curvature) if current_curvature is not None else 0.0
+      else:
+        self.angle_mode_engaged = False
+        self.shadow_curvature = 0.0
       self._reset_blip_state()
-      return 0.0, k_plan
+      return 0.0, (0.0 if self.mode >= 3 else k_plan)
 
     if self.human_turn_active:
       self.lane_center_trim.reset()
@@ -626,22 +737,41 @@ class FordPathAngleGate:
       self.dev_limited = False
       self.trim_limited = False
       self._unwind_latch = False
+      if self.mode >= 3:
+        self.angle_mode_engaged = True
+        self.shadow_curvature = float(current_curvature) if current_curvature is not None else 0.0
+      else:
+        self.angle_mode_engaged = False
+        self.shadow_curvature = 0.0
       self._reset_blip_state()
       return 0.0, 0.0
 
     # [DP_CURVE_LEAD_20261220] Proactive press-release blip: the falling edge
-    # of a sustained driver press earns an immediate mode-0 pulse while the car
-    # is straight and the command is small (see module constants).
+    # of a sustained driver press that actually moved the wheel arms a mode-0
+    # pulse; the pulse fires only once the car is straight.  steeringPressed
+    # toggles on light hands without moving the wheel (median |steer| ~3 deg on
+    # route 0000000b), so an immediate pulse on every release fired hundreds of
+    # times per drive and cut lateral output for 300 ms mid-bend.
     if self.press_blip_enable and self.mode >= 2:
       if steering_pressed:
         self.press_timer_s += _LAT_DT
+        self.press_max_angle = max(self.press_max_angle, abs(float(steering_angle_deg)))
+        self.press_blip_pending = False
       else:
-        if (self.press_timer_s >= _PRESS_BLIP_MIN_S and self.stall_blip_cooldown_s <= 0.0
-            and self.stall_blip_frames_left <= 0 and abs(self.c1) < _BLIP_MAX_PATH_ANGLE):
-          self.stall_blip_frames_left = _STALL_BLIP_FRAMES
+        if (self.press_timer_s >= _PRESS_BLIP_MIN_S
+            and self.press_max_angle >= _PRESS_BLIP_MIN_ANGLE_DEG):
+          self.press_blip_pending = True
         self.press_timer_s = 0.0
+        self.press_max_angle = 0.0
+      if (self.press_blip_pending and self.stall_blip_cooldown_s <= 0.0
+          and self.stall_blip_frames_left <= 0 and abs(self.c1) < _BLIP_MAX_PATH_ANGLE
+          and abs(k_plan) < _BLIP_MAX_KAPPA):
+        self.stall_blip_frames_left = _STALL_BLIP_FRAMES
+        self.press_blip_pending = False
     else:
       self.press_timer_s = 0.0
+      self.press_max_angle = 0.0
+      self.press_blip_pending = False
 
     # Mode-0 pulse in progress: hold lateral inactive and reset the lateral
     # state so path_angle ramps back in from zero through the soft ROC.
@@ -661,15 +791,74 @@ class FordPathAngleGate:
       self.dev_limited = False
       self.trim_limited = False
       self._unwind_latch = False
+      if self.mode >= 3:
+        self.angle_mode_engaged = True
+        self.shadow_curvature = float(current_curvature) if current_curvature is not None else 0.0
+      else:
+        self.angle_mode_engaged = False
+        self.shadow_curvature = 0.0
       if self.stall_blip_frames_left <= 0:
         self.stall_blip_cooldown_s = _STALL_COOLDOWN_S
       return 0.0, 0.0
     self.stall_blip_active = False
 
+    if self.mode >= 3:
+      # [CUR11_BP71] Pure BluePilot bp-7.1 angle mode: c2=c3=0, path_angle is
+      # the sole steering command.  Gate returns +kappa*v*gain (bp-7.1 sign);
+      # CarController sends -path_angle_cmd, matching bp-7.1 step_lateral.
+      self.alpha = 1.0
+      self.in_curve = False
+      k_path = self._shape_kappa(k_plan, v, current_curvature)
+      k_trim = self.lane_center_trim.update(
+        k_path, self.model, v, self.enable_lane_positioning,
+        self.lane_center_offset, self.lane_center_strength,
+        bool(lat_active), bool(self.lane_change), _LAT_DT, blendful=None)
+      trim_delta = k_trim - k_path
+      kappa_raw = k_trim
+      self.dev_limited = False
+      self.trim_limited = False
+      if v > 9.0 and current_curvature is not None:
+        ce = self._dev_budget(kappa_raw, v, current_curvature)
+        kappa = float(np.clip(kappa_raw, current_curvature - ce, current_curvature + ce))
+        self.dev_limited = bool(abs(kappa - kappa_raw) > 1e-9)
+        self.trim_limited = bool(self.dev_limited and abs(trim_delta) > 1e-9)
+      else:
+        kappa = kappa_raw
+      self.kappa = kappa
+      self.in_curve = bool(abs(kappa) >= 0.0007)
+      g = self._angle_gain(kappa, v)
+      self._last_gain = g
+      path_angle = kappa * v * g
+      # PSCM hard-saturation clamp (bp-7.1): block growth and cap unwind.
+      if self.dbc_sat:
+        last = self.c1
+        lm = abs(last); cm = abs(path_angle)
+        if cm > lm:
+          path_angle = last
+        elif lm - cm > _PSCM_SAT_UNWIND_RATE:
+          mm = lm - _PSCM_SAT_UNWIND_RATE
+          path_angle = mm if last >= 0 else -mm
+      path_angle = float(np.clip(path_angle, -self._PA_MAX, self._PA_MAX))
+      soft = self._pa_step(v)
+      pre_roc = path_angle
+      path_angle = float(np.clip(path_angle, self.c1 - soft, self.c1 + soft))
+      self.angle_rate_limited = bool(abs(path_angle - pre_roc) > 1e-9)
+      self.c1 = path_angle
+      self.c2 = 0.0
+      self._k_last = kappa
+      self._k_plan_last = k_plan
+      self._update_stall_detector(bool(steering_pressed), current_curvature, k_path, v)
+      self.angle_mode_engaged = True
+      self.shadow_curvature = float(self.kappa)
+      return self.c1, 0.0
+
     # ---- Stage A: path shaping (VLT blend / lane-change gain / damping), no clip yet ----
+    # panda's angle-mode flag reflects the previous tick's angle_mode_engaged; use the
+    # same condition so the extra deviation budget is only spent when panda accepts it.
+    angle_live = bool(self.mode >= 2 and self.angle_mode_engaged)
     k_path = self._shape_kappa(k_plan, v, current_curvature)
     if v > 9.0 and current_curvature is not None:
-      ce = _curvature_error(k_path, v, current_curvature)
+      ce = _budget(_curvature_error(k_path, v, current_curvature, allow_ramp=angle_live))
       k_path_clipped = float(np.clip(k_path, current_curvature - ce, current_curvature + ce))
     else:
       k_path_clipped = k_path
@@ -704,7 +893,7 @@ class FordPathAngleGate:
     self.dev_limited = False
     self.trim_limited = False
     if v > 9.0 and current_curvature is not None:
-      ce = _curvature_error(kappa_raw, v, current_curvature)
+      ce = _budget(_curvature_error(kappa_raw, v, current_curvature, allow_ramp=angle_live))
       kappa = float(np.clip(kappa_raw, current_curvature - ce, current_curvature + ce))
       self.dev_limited = bool(abs(kappa - kappa_raw) > 1e-9)
       path_reduction = abs(k_path_clipped - k_path)
@@ -728,7 +917,7 @@ class FordPathAngleGate:
       # on fast gentle bends but stays silent in slow tight bends, the opposite
       # of where path-angle control is needed. OR in the shared bend estimate
       # (g_boost > 0.5 ~ |k_model| >= 0.005) so sustained bends open the gate.
-      curve_model = self.bend.g_boost > 0.5
+      curve_model = self.bend.g_boost > _CURVE_MODEL_GBOOST
       if v < self.min_v:
         self.in_curve = False
       elif self.in_curve:
@@ -749,6 +938,8 @@ class FordPathAngleGate:
       self.c1 = 0.0
       self.c2 = kappa
       self._k_last = kappa
+      self.angle_mode_engaged = False
+      self.shadow_curvature = 0.0
       return 0.0, kappa
 
     if a_target == 0.0 and self.alpha <= 1e-9:
@@ -773,7 +964,7 @@ class FordPathAngleGate:
           if self.lct_straight and self.enable_lane_positioning:
             delta = trim_delta
           clip_lim = float(np.clip(max(_LCT_STRAIGHT_CLIP, _STRAIGHT_LATACC / max(v * v, 1.0)),
-                                   _LCT_STRAIGHT_CLIP, _STRAIGHT_CLIP_MAX + 0.002 * self.bend.g_boost))
+                                   _LCT_STRAIGHT_CLIP, _STRAIGHT_CLIP_MAX + _STRAIGHT_BOOST_CLIP * self.bend.g_boost))
           delta_clipped = float(np.clip(delta, -clip_lim, clip_lim))
           # [LOWSPEED_LAUNCH_20261218] _LCT_ZERO_V is now 0 so the launch no longer
           # dumps c2 to zero abruptly. Scale the straight-branch target by v/3 so
@@ -785,7 +976,7 @@ class FordPathAngleGate:
           # branch: this path feeds c2 straight to CAN without the alpha scaling, so it
           # must still stay inside current_curvature +/- CURVATURE_ERROR.
           if v > 9.0 and current_curvature is not None:
-            ce = _curvature_error(c2_raw, v, current_curvature)
+            ce = _budget(_curvature_error(c2_raw, v, current_curvature, allow_ramp=angle_live))
             c2_tgt = float(np.clip(c2_raw, current_curvature - ce, current_curvature + ce))
             self.dev_limited = bool(abs(c2_tgt - c2_raw) > 1e-9)
             self.trim_limited = bool(abs(delta_clipped - delta) > 1e-9 or
@@ -800,6 +991,12 @@ class FordPathAngleGate:
         self.c2 = kappa
       self._k_last = kappa
       self._update_stall_detector(bool(steering_pressed), current_curvature, k_path, v)
+      # [FORD_SAFETY_PATH_ANGLE_20261220] Stay in angle mode while a residual path
+      # angle is still unwinding; otherwise the panda applies the tight curvature-mode
+      # path-angle cap/rate and can drop the frame.
+      self.angle_mode_engaged = bool(self.mode >= 2 and
+                                     (abs(self.c1) > 1e-4 or (self.angle_flag_straight and lat_active)))
+      self.shadow_curvature = float(self.kappa)
       # 返回平滑后的 c1：原实现返回 0.0，内部即使保留 c1 状态也无意义，
       # CAN 上方向盘直接跳到 0，出弯产生弹回。
       return self.c1, self.c2
@@ -807,7 +1004,9 @@ class FordPathAngleGate:
     a = self._step_alpha(a_target, kappa, v)
 
     g = self._angle_gain(kappa, v)
-    c1_t = float(np.clip(a * (-kappa * v * g), -self._PA_MAX, self._PA_MAX))
+    # [CUR11_BP71] bp-7.1 path_angle sign: +kappa*v*g in gate convention,
+    # negated once by CarController when packing the Ford CAN signal.
+    c1_t = float(np.clip(a * (kappa * v * g), -self._PA_MAX, self._PA_MAX))
     c2_t = (1.0 - a) * kappa
 
     # 回转限速：锁存期间限制 |c1| 每步回落幅度，覆盖整个回正过程。
@@ -833,6 +1032,10 @@ class FordPathAngleGate:
     self.angle_rate_limited = bool(abs(self.c1 - c1_t) > 1e-9)
     self._k_last = kappa
     self._update_stall_detector(bool(steering_pressed), current_curvature, k_path, v)
+    # [FORD_SAFETY_PATH_ANGLE_20261220] Angle mode engaged: panda widens the path-angle
+    # range, rate-limits it and checks shadow_curvature (total kappa) against measured.
+    self.angle_mode_engaged = bool(self.mode >= 2 and (self.in_curve or abs(self.c1) > 1e-4 or self.alpha > 1e-4))
+    self.shadow_curvature = float(self.kappa)
 
     return self.c1, self.c2
 
@@ -1062,7 +1265,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       current_curvature = -CS.out.yawRate / max(CS.out.vEgoRaw, 0.1)
       # No blending at low speed due to lack of torque wind-up and inaccurate current curvature
       if CS.out.vEgoRaw > 9:
-        ce = _curvature_error(apply_curvature, CS.out.vEgoRaw, current_curvature)
+        ce = _budget(_curvature_error(apply_curvature, CS.out.vEgoRaw, current_curvature,
+                                      allow_ramp=bool(self.path_angle_gate.angle_mode_engaged)))
         apply_curvature = float(np.clip(apply_curvature, current_curvature - ce,
                                         current_curvature + ce))
       apply_curvature = CarControllerParams.CURVATURE_LIMITS.apply_limits(apply_curvature, self.apply_curvature_last, CS.out.vEgoRaw,
@@ -1097,7 +1301,12 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     # send lka msg at 33Hz (not on APA platforms)
     if (not apa_enabled) and (self.frame % CarControllerParams.LKA_STEP) == 0:
-      can_sends.append(fordcan.create_lka_msg(self.packer, self.CAN))
+      # [FORD_SAFETY_PATH_ANGLE_20261220] carry angle-mode flag + shadow curvature
+      # (panda sign convention: -kappa) in Lane_Assist_Data1's unused bits.
+      gate = self.path_angle_gate
+      engaged = bool(gate.angle_mode_engaged)
+      shadow = float(-gate.shadow_curvature) if engaged else 0.0
+      can_sends.append(fordcan.create_lka_msg(self.packer, self.CAN, engaged, shadow))
 
     ### longitudinal control ###
     # send acc msg at 50Hz

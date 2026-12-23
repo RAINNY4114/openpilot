@@ -48,16 +48,35 @@ def _dp_tuning():
   return _DP_CACHE["ramp"], _DP_CACHE["prec"]
 
 
-def create_lka_msg(packer, CAN: CanBus):
+_LKA_SHADOW_CURVATURE_SCALE = 1e-6  # 1/m per raw unit; must match ford.h FORD_BP_SHADOW_CURVATURE_TO_CAN
+
+
+def create_lka_msg(packer, CAN: CanBus, angle_mode_engaged: bool = False, shadow_curvature: float = 0.0):
   """
-  Creates an empty CAN message for the Ford LKA Command.
+  Creates a CAN message for the Ford LKA Command.
 
   This command can apply "Lane Keeping Aid" maneuvers, which are subject to the PSCM lockout.
 
+  BluePilot-style extension (ported from hwh-kavin sp-master-bp-260825): the angle-mode
+  flag and the shadow curvature are packed into bits of Lane_Assist_Data1 that no DBC
+  signal maps to (byte 4 bit 0, bytes 5-6), so the panda safety layer can read them
+  synchronously out of the same message it already checks.  shadow_curvature is the total
+  commanded curvature (panda wire sign convention, i.e. -kappa from openpilot) and is only
+  consumed while angle_mode_engaged is set.
+
   Frequency is 33Hz.
   """
+  addr, dat, bus = packer.make_can_msg("Lane_Assist_Data1", CAN.main, {})
+  dat = bytearray(dat)
 
-  return packer.make_can_msg("Lane_Assist_Data1", CAN.main, {})
+  shadow_raw = int(round(float(shadow_curvature) / _LKA_SHADOW_CURVATURE_SCALE))
+  shadow_raw = max(-32768, min(32767, shadow_raw)) & 0xFFFF
+
+  dat[4] |= 1 if angle_mode_engaged else 0
+  dat[5] = (shadow_raw >> 8) & 0xFF
+  dat[6] = shadow_raw & 0xFF
+
+  return addr, bytes(dat), bus
 
 
 def create_lat_ctl_msg(packer, CAN: CanBus, lat_active: bool, path_offset: float, path_angle: float, curvature: float,

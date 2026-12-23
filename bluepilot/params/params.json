@@ -1,0 +1,550 @@
+{
+  "params": [
+    {
+      "name": "FordLowSpeedFactor_ang",
+      "default": 1.0,
+      "min": 0.5,
+      "max": 1.5,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordHighSpeedFactor_ang",
+      "default": 1.0,
+      "min": 0.5,
+      "max": 1.5,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordHighSpeedDampening_ang",
+      "default": 1.0,
+      "min": 0.25,
+      "max": 1.25,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleBaseGain",
+      "default": 1.25,
+      "min": 0.5,
+      "max": 2.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleDeviationClip",
+      "default": 5,
+      "min": 2,
+      "max": 8,
+      "type": "int",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "lane_change_factor_high_ang",
+      "default": 1.0,
+      "min": 0.85,
+      "max": 1.5,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordPrefSteerAngleCurvature",
+      "default": false,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningLaneChgFactorHigh",
+      "default": 0.85,
+      "min": 0.5,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "lane_change_factor_high",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningPCBlendRatio_high_C",
+      "default": 0.4,
+      "min": 0.0,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "pc_blend_ratio_high_C_UI",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningPCBlendRatio_low_C",
+      "default": 0.4,
+      "min": 0.0,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "pc_blend_ratio_low_C_UI",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningEnableLanePositioning",
+      "default": false,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "enable_lane_positioning",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningEnableHighCurvatureMode",
+      "default": false,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "enable_high_curvature_mode",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningCustomPathOffset",
+      "default": 0.0,
+      "min": -0.5,
+      "max": 0.5,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "custom_path_offset",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningWheelAngleLookupTime",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 0.8,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "wheel_angle_lookup_time",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningPathOffsetLookupTime",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 0.8,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "path_offset_lookup_time",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningEnableLanefullMode",
+      "default": false,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "enable_lane_full_mode",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningTuningCustomProfile",
+      "default": 0,
+      "min": 0,
+      "max": 1,
+      "type": "int",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "custom_profile",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningLCPIDGainUI",
+      "default": 3.0,
+      "min": 0.0,
+      "max": 5.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "LC_PID_gain_UI",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLatTuningHCPIDGainUI",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 5.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "ccProp": "HC_PID_gain_UI",
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleMode",
+      "default": 2,
+      "min": 0,
+      "max": 2,
+      "type": "int",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleGateEnter",
+      "default": 0.55,
+      "min": 0.30,
+      "max": 3.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleGateExit",
+      "default": 0.35,
+      "min": 0.10,
+      "max": 2.90,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordPathAngleBlendRatio",
+      "default": 0.2,
+      "min": 0.0,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordVLTExtraMax",
+      "default": 0.08,
+      "min": 0.0,
+      "max": 0.20,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleUnwindRate",
+      "default": 0.55,
+      "min": 0.10,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleMinSpeed",
+      "default": 8.0,
+      "min": 0.0,
+      "max": 20.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleHumanTurn",
+      "default": true,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleDampLow",
+      "default": 1.0,
+      "min": 0.5,
+      "max": 1.25,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleBlendMod",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleFlagStraight",
+      "default": true,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleStallBlip",
+      "default": true,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAnglePressBlip",
+      "default": false,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleBlipMaxKappa",
+      "default": 0.002,
+      "min": 0.0,
+      "max": 0.02,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordAngleCurvErrRamp",
+      "default": 0.005,
+      "min": 0.0,
+      "max": 0.006,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTEnable",
+      "default": true,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTOffset",
+      "default": 0.0,
+      "min": -0.5,
+      "max": 0.5,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTStrength",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTStraight",
+      "default": true,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTStraightBoost",
+      "default": 0.004,
+      "min": 0.0,
+      "max": 0.008,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTCurveBias",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 0.3,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTNear",
+      "default": 0.4,
+      "min": 0.0,
+      "max": 1.5,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTNearBase",
+      "default": 0.3,
+      "min": 0.0,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTTau",
+      "default": 0.5,
+      "min": 0.04,
+      "max": 2.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTRoc",
+      "default": 0.002,
+      "min": 0.0005,
+      "max": 0.05,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTLead",
+      "default": 1.2,
+      "min": 0.0,
+      "max": 4.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTPosGain",
+      "default": 2.0,
+      "min": 0.2,
+      "max": 2.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTLatAccCap",
+      "default": 4.0,
+      "min": 2.0,
+      "max": 4.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTBlendful",
+      "default": 2,
+      "min": 0,
+      "max": 2,
+      "type": "int",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTBlendfulModeld",
+      "default": true,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTBlendfulMinTrust",
+      "default": 0.25,
+      "min": 0.0,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTBlendfulGain",
+      "default": 1.0,
+      "min": 0.5,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTTrustFloor",
+      "default": 0.2,
+      "min": 0.0,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTCurveTauScale",
+      "default": 0.4,
+      "min": 0.2,
+      "max": 1.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordLCTCurveRocScale",
+      "default": 4.0,
+      "min": 1.0,
+      "max": 6.0,
+      "type": "float",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordCurveLead",
+      "default": true,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    },
+    {
+      "name": "FordCurveLeadExit",
+      "default": true,
+      "type": "bool",
+      "flags": ["PERSISTENT", "BACKUP"],
+      "create_default": false,
+      "enabled": true
+    }
+  ]
+}

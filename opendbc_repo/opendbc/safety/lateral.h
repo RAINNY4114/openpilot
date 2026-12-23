@@ -257,8 +257,14 @@ static bool steer_angle_cmd_checks(int desired_angle, bool steer_control_enabled
   return steer_angle_cmd_common_checks(violation, desired_angle, steer_control_enabled, limits.max_angle);
 }
 
-// Safety checks for curvature-based steering commands
-static bool steer_curvature_cmd_checks(int desired_curvature, int steer_power, bool steer_control_enabled, const CurvatureSteeringLimits limits) {
+// Safety checks for curvature-based steering commands.
+// enforce_error=false keeps every magnitude / lateral accel / jerk / controls check but skips
+// the deviation-from-measured-curvature band.  Ford's angle mode uses that when path_angle is
+// the primary actuator and the total curvature is cross-checked through its shadow-curvature
+// channel instead (the residual curvature signal alone legitimately differs from the measured
+// curvature while path_angle supplies the rest).
+static bool steer_curvature_cmd_checks_ex(int desired_curvature, int steer_power, bool steer_control_enabled,
+                                          const CurvatureSteeringLimits limits, bool enforce_error) {
   // Highway curves are rolled in the direction of the turn, add tolerance to compensate
   const float MAX_LATERAL_ACCEL = ISO_LATERAL_ACCEL + (EARTH_G * AVERAGE_ROAD_ROLL);  // ~3.6 m/s^2
   // Lower than ISO 11270 lateral jerk limit, which is 5.0 m/s^3
@@ -288,7 +294,7 @@ static bool steer_curvature_cmd_checks(int desired_curvature, int steer_power, b
 
     // *** curvature error from measured ***
     // ensure we start moving in direction of meas while respecting relaxed rate limits if error is exceeded
-    if ((limits.max_curvature_error != 0) && (vehicle_speed_ms(safety.vehicle_speed.values[0]) > limits.curvature_error_min_speed)) {
+    if (enforce_error && (limits.max_curvature_error != 0) && (vehicle_speed_ms(safety.vehicle_speed.values[0]) > limits.curvature_error_min_speed)) {
       // flipped fudge to avoid false positives
       const float fudged_speed_error = vehicle_speed_ms(safety.vehicle_speed.max) + 1.0f;
       const float max_curvature_rate_sec_relaxed = MAX_LATERAL_JERK / (fudged_speed_error * fudged_speed_error);
@@ -353,6 +359,11 @@ static bool steer_curvature_cmd_checks(int desired_curvature, int steer_power, b
   }
 
   return violation;
+}
+
+static bool steer_curvature_cmd_checks(int desired_curvature, int steer_power, bool steer_control_enabled,
+                                       const CurvatureSteeringLimits limits) {
+  return steer_curvature_cmd_checks_ex(desired_curvature, steer_power, steer_control_enabled, limits, true);
 }
 
 static float get_curvature_factor(const float speed, const AngleSteeringParams params) {

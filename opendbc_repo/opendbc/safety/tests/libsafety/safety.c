@@ -266,6 +266,14 @@ int get_curvature_meas_max(void){
   return safety.curvature_state.meas.max;
 }
 
+void set_desired_path_angle_last(int t){
+  SAFETY_SET(desired_path_angle_last, t);
+}
+
+int get_desired_path_angle_last(void){
+  return safety.desired_path_angle_last;
+}
+
 
 // ***** car specific helpers *****
 

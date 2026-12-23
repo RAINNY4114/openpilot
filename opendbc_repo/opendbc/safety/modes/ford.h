@@ -88,6 +88,34 @@ static bool ford_get_quality_flag_valid(const CANPacket_t *msg) {
 
 #define FORD_CANFD_INACTIVE_CURVATURE_RATE 1024U
 
+// BluePilot-style path-angle (angle mode) support.  openpilot sends path_angle in the same
+// LMC frame as curvature: curvature mode only needs a small trim (+/-0.25 rad), while angle
+// mode uses path_angle as the steering actuator and may swing over the full DBC range
+// (+0.5235 / -0.5 rad).  Angle mode is only allowed when openpilot flags it in
+// Lane_Assist_Data1 and reports a shadow curvature that is checked against the measured
+// curvature (see ford_shadow_curvature_error_check).
+#define FORD_PATH_ANGLE_MIN -0.25f
+#define FORD_PATH_ANGLE_MAX 0.25f
+#define FORD_DBC_PATH_ANGLE_MIN -0.5f
+#define FORD_DBC_PATH_ANGLE_MAX 0.5235f
+#define FORD_BP_SHADOW_MAX_ANGLE_ERROR 400   // 0.008 1/m in curvature CAN units (50000 per 1/m)
+
+// Rate table mirrors the openpilot path-angle slew (0.055 / 0.0425 / 0.009 rad per 20 Hz call,
+// scaled 0.95 in openpilot) with the usual safety margin (+1 CAN unit, speed fudged down 1 m/s).
+static const AngleSteeringLimits FORD_PATH_ANGLE_LIMITS = {
+  .max_angle = 1047,               // 0.5235 rad * 2000
+  .angle_deg_to_can = 2000.0f,     // 1 / 0.0005 rad per CAN unit
+  .angle_rate_up_lookup = {
+    .x = {10.0f, 15.0f, 25.0f},
+    .y = {0.0561f, 0.04335f, 0.00918f}
+  },
+  .angle_rate_down_lookup = {
+    .x = {10.0f, 15.0f, 25.0f},
+    .y = {0.0561f, 0.04335f, 0.00918f}
+  },
+  .frequency = 20U,
+};
+
 static const CurvatureSteeringLimits FORD_STEERING_LIMITS = {
   .max_curvature = 1000,              // 0.02 rad/m * curvature_to_can
   .curvature_to_can = 50000.0f,       // CAN units per rad/m
@@ -151,6 +179,63 @@ static void ford_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, FORD_Steering_Data_FD1, FORD_MAIN_BUS)) {
     safety.mads_button_press = GET_BIT(msg, 40U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
   }
+}
+
+// Path-angle rate limit and enable checks.  The reference advances toward the request at
+// the allowed rate every frame, so a transient overshoot is rate-limited (blocked) instead
+// of locking lateral control out until the command returns to zero, while a persistent
+// jump is still only accepted at the rate limit.
+static bool path_angle_cmd_checks(int desired_path_angle, bool steer_control_enabled, const AngleSteeringLimits limits) {
+  bool violation = false;
+  const bool controls_allowed = safety.controls_allowed || safety.controls_allowed_lateral;
+  const int target = safety_clamp_int(desired_path_angle, -limits.max_angle, limits.max_angle);
+
+  if (controls_allowed && steer_control_enabled) {
+    const float fudged_speed = vehicle_speed_ms(safety.vehicle_speed.min) - 1.0f;
+    const int delta_up = limit_to_can(safety_interpolate(limits.angle_rate_up_lookup, fudged_speed), limits.angle_deg_to_can, 1.0f);
+    const int delta_down = limit_to_can(safety_interpolate(limits.angle_rate_down_lookup, fudged_speed), limits.angle_deg_to_can, 1.0f);
+
+    const int highest = safety.desired_path_angle_last + ((safety.desired_path_angle_last > 0) ? delta_up : delta_down);
+    const int lowest = safety.desired_path_angle_last - ((safety.desired_path_angle_last >= 0) ? delta_down : delta_up);
+    violation = safety_max_limit_check(desired_path_angle, highest, lowest);
+
+    if (!violation) {
+      safety.desired_path_angle_last = target;
+    } else if (target > safety.desired_path_angle_last) {
+      safety.desired_path_angle_last = safety_min_int(safety.desired_path_angle_last + delta_up, target);
+    } else {
+      safety.desired_path_angle_last = safety_max_int(safety.desired_path_angle_last - delta_down, target);
+    }
+  } else {
+    safety.desired_path_angle_last = 0;
+  }
+
+  // path angle must be zero while not steering or when controls are not allowed
+  if (!steer_control_enabled && (desired_path_angle != 0)) {
+    violation = true;
+  }
+  if (!controls_allowed && steer_control_enabled) {
+    violation = true;
+  }
+  if (!controls_allowed || !steer_control_enabled) {
+    safety.desired_path_angle_last = 0;
+  }
+
+  return violation;
+}
+
+// Angle mode has no direct path-angle measurement to compare against, so openpilot reports the
+// total commanded curvature it derived the path angle from (shadow curvature) and safety bounds
+// it against the measured curvature, like BluePilot bp-7.0.
+static bool ford_shadow_curvature_error_check(int shadow_curvature_can, bool steer_control_enabled) {
+  bool violation = false;
+  if (steer_control_enabled &&
+      (vehicle_speed_ms(safety.vehicle_speed.values[0]) > FORD_STEERING_LIMITS.curvature_error_min_speed)) {
+    const int lowest_allowed = safety.curvature_state.meas.min - FORD_BP_SHADOW_MAX_ANGLE_ERROR - 1;
+    const int highest_allowed = safety.curvature_state.meas.max + FORD_BP_SHADOW_MAX_ANGLE_ERROR + 1;
+    violation = safety_max_limit_check(shadow_curvature_can, highest_allowed, lowest_allowed);
+  }
+  return violation;
 }
 
 static bool ford_tx_hook(const CANPacket_t *msg) {
@@ -225,6 +310,11 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     if (action != 0U) {
       tx = false;
     }
+
+    // Angle-mode flag + shadow curvature packed into Lane_Assist_Data1 bits with no DBC
+    // signal mapped to them (byte 4 bit 0, bytes 5-6; see fordcan.create_lka_msg).
+    safety.angle_mode_engaged = (msg->data[4] & 0x1U) != 0U;
+    safety.shadow_curvature_raw = (int16_t)(((uint16_t)msg->data[5] << 8) | (uint16_t)msg->data[6]);
   }
 
   // Safety check for LateralMotionControl action
@@ -236,13 +326,32 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     uint32_t raw_path_angle = GET_BYTES_BE(msg, 3, 2) >> 5;
     uint32_t raw_path_offset = GET_BYTES_BE(msg, 5, 2) >> 6;
 
-    // These signals are not yet tested with the current safety limits
-    bool violation = (raw_curvature_rate != FORD_INACTIVE_CURVATURE_RATE) || (raw_path_angle != FORD_INACTIVE_PATH_ANGLE) || (raw_path_offset != FORD_INACTIVE_PATH_OFFSET);
+    // curvature rate and path offset are not used by openpilot and stay at their sentinels
+    bool violation = (raw_curvature_rate != FORD_INACTIVE_CURVATURE_RATE) || (raw_path_offset != FORD_INACTIVE_PATH_OFFSET);
 
-    // Check angle error and steer_control_enabled
+    const bool angle_mode = safety.angle_mode_engaged;
+
+    // Check angle error and steer_control_enabled.  In angle mode the curvature signal is
+    // only the residual (1 - alpha) share of the command, so the measured-curvature error
+    // band does not apply; the shadow curvature check below covers the total command.
     int desired_curvature = from_offset(raw_curvature, FORD_INACTIVE_CURVATURE);  // /FORD_STEERING_LIMITS.curvature_to_can to get real curvature
-    const bool curvature_violation = steer_curvature_cmd_checks(desired_curvature, 0, steer_control_enabled, FORD_STEERING_LIMITS);
+    const bool curvature_violation = steer_curvature_cmd_checks_ex(desired_curvature, 0, steer_control_enabled,
+                                                                   FORD_STEERING_LIMITS, !angle_mode);
     violation = violation || curvature_violation;
+
+    // Path angle: bounded value and rate limit, tight +/-0.25 rad unless angle mode is flagged
+    int desired_path_angle = from_offset(raw_path_angle, FORD_INACTIVE_PATH_ANGLE);
+    const float path_angle_min_phys = angle_mode ? FORD_DBC_PATH_ANGLE_MIN : FORD_PATH_ANGLE_MIN;
+    const float path_angle_max_phys = angle_mode ? FORD_DBC_PATH_ANGLE_MAX : FORD_PATH_ANGLE_MAX;
+    const int path_angle_min_can = (int)(path_angle_min_phys * FORD_PATH_ANGLE_LIMITS.angle_deg_to_can);
+    const int path_angle_max_can = (int)(path_angle_max_phys * FORD_PATH_ANGLE_LIMITS.angle_deg_to_can);
+    violation = violation || safety_max_limit_check(desired_path_angle, path_angle_max_can, path_angle_min_can);
+    violation = violation || path_angle_cmd_checks(desired_path_angle, steer_control_enabled, FORD_PATH_ANGLE_LIMITS);
+
+    if (angle_mode && steer_control_enabled) {
+      const int shadow_curvature_can = (int)((float)safety.shadow_curvature_raw * 0.05f);
+      violation = violation || ford_shadow_curvature_error_check(shadow_curvature_can, steer_control_enabled);
+    }
 
     if (violation) {
       tx = false;
@@ -258,13 +367,30 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     uint32_t raw_path_angle = (GET_BYTES_BE(msg, 3, 2) >> 2) & 0x7FFU;
     unsigned int raw_path_offset = GET_BYTES_BE(msg, 4, 2) & 0x3FFU;
 
-    // These signals are not yet tested with the current safety limits
-    bool violation = (raw_curvature_rate != FORD_CANFD_INACTIVE_CURVATURE_RATE) || (raw_path_angle != FORD_INACTIVE_PATH_ANGLE) || (raw_path_offset != FORD_INACTIVE_PATH_OFFSET);
+    // curvature rate and path offset are not used by openpilot and stay at their sentinels
+    bool violation = (raw_curvature_rate != FORD_CANFD_INACTIVE_CURVATURE_RATE) || (raw_path_offset != FORD_INACTIVE_PATH_OFFSET);
 
-    // Check angle error and steer_control_enabled
+    const bool angle_mode = safety.angle_mode_engaged;
+
+    // Check angle error and steer_control_enabled (see LMC handler for the angle-mode rule)
     int desired_curvature = from_offset(raw_curvature, FORD_INACTIVE_CURVATURE);  // /FORD_STEERING_LIMITS.curvature_to_can to get real curvature
-    const bool curvature_violation = steer_curvature_cmd_checks(desired_curvature, 0, steer_control_enabled, FORD_STEERING_LIMITS);
+    const bool curvature_violation = steer_curvature_cmd_checks_ex(desired_curvature, 0, steer_control_enabled,
+                                                                   FORD_STEERING_LIMITS, !angle_mode);
     violation = violation || curvature_violation;
+
+    // Path angle: bounded value and rate limit, tight +/-0.25 rad unless angle mode is flagged
+    int desired_path_angle = from_offset(raw_path_angle, FORD_INACTIVE_PATH_ANGLE);
+    const float path_angle_min_phys = angle_mode ? FORD_DBC_PATH_ANGLE_MIN : FORD_PATH_ANGLE_MIN;
+    const float path_angle_max_phys = angle_mode ? FORD_DBC_PATH_ANGLE_MAX : FORD_PATH_ANGLE_MAX;
+    const int path_angle_min_can = (int)(path_angle_min_phys * FORD_PATH_ANGLE_LIMITS.angle_deg_to_can);
+    const int path_angle_max_can = (int)(path_angle_max_phys * FORD_PATH_ANGLE_LIMITS.angle_deg_to_can);
+    violation = violation || safety_max_limit_check(desired_path_angle, path_angle_max_can, path_angle_min_can);
+    violation = violation || path_angle_cmd_checks(desired_path_angle, steer_control_enabled, FORD_PATH_ANGLE_LIMITS);
+
+    if (angle_mode && steer_control_enabled) {
+      const int shadow_curvature_can = (int)((float)safety.shadow_curvature_raw * 0.05f);
+      violation = violation || ford_shadow_curvature_error_check(shadow_curvature_can, steer_control_enabled);
+    }
 
     if (violation) {
       tx = false;

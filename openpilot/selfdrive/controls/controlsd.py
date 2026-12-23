@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import math
-import os
 from numbers import Number
 
 from openpilot.cereal import log
@@ -21,6 +20,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurv
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+from openpilot.selfdrive.controls.lib.aa_brake_apply import AABrakeApply
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
@@ -36,18 +36,6 @@ LaneChangeDirection = log.LaneChangeDirection
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
-# [DP_CURVE_LEAD_20261220] Ford-side parameter directory (same files the Ford
-# carcontroller hot-reloads).  Missing files fall back to the defaults below.
-_FORD_PARAM_DIR = "/data/ford_params"
-
-
-def _read_ford_param(name, default, cast=float):
-  try:
-    with open(os.path.join(_FORD_PARAM_DIR, name), "r") as f:
-      return cast(f.read().strip())
-  except Exception:
-    return default
-
 
 class Controls(ControlsExt):
   def __init__(self) -> None:
@@ -60,6 +48,8 @@ class Controls(ControlsExt):
     ControlsExt.__init__(self, self.CP, self.params)
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP, self.CP_SP)
+
+    self.AAB = AABrakeApply()
 
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
                                    'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
@@ -74,7 +64,7 @@ class Controls(ControlsExt):
     # [DP_CURVE_LEAD_20261220] Adaptive plan-curvature lead (hwh-kavin
     # sp-master-bp-260825): sample the model plan further ahead when a sharp
     # bend is predicted and unwind earlier past the apex.  Read once and then
-    # hot-reloaded every 2 s from /data/ford_params.
+    # hot-reloaded every 2 s from the BluePilot params (FordCurveLead*).
     self._curve_lead_tick = 0
     self.curve_lead_enable = True
     self.curve_lead_exit_enable = True
@@ -106,8 +96,14 @@ class Controls(ControlsExt):
       self.calibrated_pose = self.pose_calibrator.build_calibrated_pose(device_motion)
 
   def _reload_curve_lead_params(self) -> None:
-    self.curve_lead_enable = bool(int(_read_ford_param("dp_curve_lead", 1, int)))
-    self.curve_lead_exit_enable = bool(int(_read_ford_param("dp_curve_lead_exit", 1, int)))
+    try:
+      lead = self.params.get("FordCurveLead")
+      lead_exit = self.params.get("FordCurveLeadExit")
+      self.curve_lead_enable = True if lead is None else bool(lead)
+      self.curve_lead_exit_enable = True if lead_exit is None else bool(lead_exit)
+    except Exception:
+      self.curve_lead_enable = True
+      self.curve_lead_exit_enable = True
 
   def _apply_curve_lead(self, model_v2, v_ego: float, base_curvature: float, lat_delay: float) -> float:
     """Return base_curvature advanced by the adaptive entry/exit lead.
@@ -188,6 +184,13 @@ class Controls(ControlsExt):
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, self.CP_SP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
+
+    try:
+      _aa_delta = float(self.AAB.update(v_ego=CS.vEgo, long_active=CC.longActive))
+      if _aa_delta < 0.0:
+        actuators.accel = max(float(actuators.accel) + _aa_delta, float(pid_accel_limits[0]))
+    except Exception:
+      cloudlog.exception("aa brake apply failed")
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage

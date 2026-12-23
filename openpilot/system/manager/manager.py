@@ -53,6 +53,14 @@ def manager_init() -> None:
 
   if not PC:
     run_migration(params)
+
+  # BluePilot custom params (bluepilot/params/params.json management)
+  try:
+    from bluepilot.params.bp_params import initialize_custom_params
+    initialize_custom_params(params)
+  except Exception:
+    cloudlog.exception("bluepilot params init failed")
+
   if params.get_bool("AlwaysOnDMLock"):
     params.put_bool("AlwaysOnDM", True, block=True)
 

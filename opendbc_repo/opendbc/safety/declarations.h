@@ -322,6 +322,13 @@ typedef struct {
   int desired_angle_last;
   struct sample_t angle_meas;         // last 6 steer angles
 
+  // Ford path-angle actuator (BluePilot-style angle mode): rate-limit reference for the
+  // path_angle signal, and the angle-mode flag + shadow curvature packed into
+  // Lane_Assist_Data1 by openpilot.
+  int desired_path_angle_last;
+  bool angle_mode_engaged;
+  int16_t shadow_curvature_raw;
+
   CurvatureSteeringState curvature_state;
 
   // time since safety mode has been changed
