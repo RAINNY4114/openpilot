@@ -34,6 +34,14 @@ class CarControllerParams:
 
   ACCEL_MAX = 2.0               # m/s^2 max acceleration
   ACCEL_MIN = -3.5              # m/s^2 max deceleration
+  # [FORD_LONG_ACCEL_CAP_20261224] Positive acceleration request cap from the 2026-12-24
+  # log analysis (routes 24/26): 10AT kickdown / high RPM (>2400 rpm) bursts at 78-82 km/h
+  # were triggered by openpilot accel requests of 1.0-2.0 m/s^2, while 40-60 km/h high RPM
+  # was low-gear hold with accelCmd 0.2-0.5 and is unaffected by a cap.
+  #   <=60 km/h: 2.0 (unchanged), 60-78 km/h ramp to 1.2, 80-100+ km/h: 1.0.
+  # Overridable via FordLongAccelCapMid / FordLongAccelCapHigh (FordLongAccelCapEnable).
+  ACCEL_CAP_BP_KPH = (0., 60., 78., 80., 100., 200.)
+  ACCEL_CAP_VALS = (2.0, 2.0, 1.2, 1.0, 1.0, 1.0)
   MIN_GAS = -0.5
   INACTIVE_GAS = -5.0
 

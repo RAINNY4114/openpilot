@@ -1,4 +1,5 @@
 import os
+import time
 
 import numpy as np
 from opendbc.car import Bus, get_safety_config, structs
@@ -34,6 +35,40 @@ def _apa_enabled() -> bool:
   return False
 
 
+_LONG_CAP_CACHE = (0.0, None)
+
+
+def _read_ford_file_param(name: str, default: str) -> str:
+  for d in _APA_PARAM_DIRS:
+    try:
+      with open(os.path.join(d, name), "r") as f:
+        return f.read().strip()
+    except OSError:
+      continue
+  return default
+
+
+def _long_accel_cap_params():
+  """[FORD_LONG_ACCEL_CAP_20261224] Read the positive accel cap overrides (1 s cache).
+
+  FordLongAccelCapEnable=1 enables the speed-scheduled cap, FordLongAccelCapMid is the
+  60-78 km/h cap and FordLongAccelCapHigh the 80+ km/h cap (m/s^2).
+  """
+  global _LONG_CAP_CACHE
+  now = time.monotonic()
+  if _LONG_CAP_CACHE[1] is not None and now - _LONG_CAP_CACHE[0] < 1.0:
+    return _LONG_CAP_CACHE[1]
+  try:
+    enabled = int(float(_read_ford_file_param("FordLongAccelCapEnable", "0"))) == 1
+    mid = float(_read_ford_file_param("FordLongAccelCapMid", "1.2"))
+    high = float(_read_ford_file_param("FordLongAccelCapHigh", "1.0"))
+    vals = (enabled, float(np.clip(mid, 0.2, 2.0)), float(np.clip(high, 0.2, 2.0)))
+  except Exception:
+    vals = (False, 1.2, 1.0)
+  _LONG_CAP_CACHE = (now, vals)
+  return vals
+
+
 class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
@@ -51,7 +86,18 @@ class CarInterface(CarInterfaceBase):
     # so limit limits of pid to prevent windup
     ACCEL_MAX_VALS = [CarControllerParams.ACCEL_MAX, 0.2]
     ACCEL_MAX_BP = [cruise_speed - 2., cruise_speed - .4]
-    return CarControllerParams.ACCEL_MIN, np.interp(current_speed, ACCEL_MAX_BP, ACCEL_MAX_VALS)
+    accel_max = float(np.interp(current_speed, ACCEL_MAX_BP, ACCEL_MAX_VALS))
+    cap_enabled, cap_mid, cap_high = _long_accel_cap_params()
+    if cap_enabled:
+      # [FORD_LONG_ACCEL_CAP_20261224] speed-scheduled positive accel cap; braking untouched.
+      # Apply as min() with the near-cruise taper so the existing taper keeps its 2.0->0.2
+      # shape and the cap only clips requests above the speed-scheduled limit.
+      vals = list(CarControllerParams.ACCEL_CAP_VALS)
+      vals[2] = cap_mid
+      vals[3] = vals[4] = vals[5] = cap_high
+      cap = float(np.interp(current_speed * 3.6, CarControllerParams.ACCEL_CAP_BP_KPH, vals))
+      accel_max = min(accel_max, cap)
+    return CarControllerParams.ACCEL_MIN, accel_max
 
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
