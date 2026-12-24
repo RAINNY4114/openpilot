@@ -88,6 +88,18 @@ class Car:
 
     self.can_callbacks = can_comm_callbacks(self.can_sock, self.pm.sock['sendcan'])
 
+    # [FORD_UI_KEEPALIVE_20261224] Fill the ~6 s window between panda switching to the Ford
+    # safety mode (which statically blocks the IPMA's ACCDATA_3/IPMA_Data from the main bus)
+    # and card's controls_update starting to send its own UI frames. Re-publish a sanitized
+    # copy of the last stock frames on bus 0 until controls_update takes over.
+    self._ui_keepalive_armed = False
+    self._ui_keepalive_active = False
+    self._ui_keepalive_stock = {
+      0x18A: bytes.fromhex("0020180134000000"),  # ACCDATA_3: FcwMsgTxt=No_Text, FcwDeny=0
+      0x3D8: bytes.fromhex("000108098045f010"),  # IPMA_Data: CamraStats=Front_Camera_OK
+    }
+    self._ui_keepalive_last = {0x18A: 0.0, 0x3D8: 0.0}
+
     is_release = False  # self.params.get_bool("IsReleaseBranch")
     is_release_sp = self.params.get_bool("IsReleaseSpBranch")
 
@@ -193,6 +205,7 @@ class Car:
     # base no-op, so nothing needs panda in ELM327 mode after the FW query above.
     if self.CP.carFingerprint.startswith('FORD_'):
       self.params.put_bool("ControlsReady", True, block=True)
+      self._ui_keepalive_armed = not self.CP.passive and not REPLAY
 
     self.v_cruise_helper = VCruiseHelper(self.CP, self.CP_SP)
 
@@ -202,11 +215,43 @@ class Car:
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
+  def _ui_keepalive_tick(self, now: float) -> None:
+    """[FORD_UI_KEEPALIVE_20261224] Send sanitized 0x18A/0x3D8 on bus 0 during the startup gap."""
+    if not self._ui_keepalive_armed or not self.sm.seen['pandaStates']:
+      return
+    if not any(str(ps.safetyModel) == 'ford' for ps in self.sm['pandaStates']):
+      return
+    if not self._ui_keepalive_active:
+      self._ui_keepalive_active = True
+      self._ui_keepalive_last = {0x18A: 0.0, 0x3D8: 0.0}
+      cloudlog.info("[FORD_UI_KEEPALIVE_20261224] starting startup UI keepalive")
+
+    msgs = []
+    for addr, period in ((0x18A, 0.1), (0x3D8, 0.5)):
+      if now - self._ui_keepalive_last[addr] >= period:
+        dat = bytearray(self._ui_keepalive_stock[addr])
+        if addr == 0x18A:
+          dat[0] &= 0x1F   # FcwMsgTxt_D_Rq = 0 (No_Text)
+          dat[1] &= ~0x04  # FcwDeny_B_Dsply = 0
+        else:
+          dat[4] &= ~0x0C  # CamraStats_D_Dsply = 0 (Front_Camera_OK)
+        msgs.append((addr, bytes(dat), 0))
+        self._ui_keepalive_last[addr] = now
+    if msgs:
+      self.pm.send('sendcan', can_list_to_can_capnp(msgs, msgtype='sendcan'))
+
   def state_update(self) -> tuple[car.CarState, custom.CarStateSP, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
+
+    # Track the latest stock IPMA UI frames on the camera bus (src=2) for the keepalive copy.
+    if self._ui_keepalive_armed:
+      for _, frames in can_list:
+        for addr, dat, src in frames:
+          if src == 2 and addr in self._ui_keepalive_stock and len(dat) == 8:
+            self._ui_keepalive_stock[addr] = bytes(dat)
 
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
@@ -298,12 +343,19 @@ class Car:
       self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
+      if self._ui_keepalive_armed:
+        self._ui_keepalive_armed = False
+        self._ui_keepalive_active = False
+        cloudlog.info("[FORD_UI_KEEPALIVE_20261224] stopping startup UI keepalive (carcontroller active)")
+
       self.CC_prev = CC
 
   def step(self):
     CS, CS_SP, RD = self.state_update()
 
     self.state_publish(CS, CS_SP, RD)
+
+    self._ui_keepalive_tick(time.monotonic())
 
     initialized = (not any(e.name == EventName.selfdriveInitializing for e in self.sm['onroadEvents']) and
                    self.sm.seen['onroadEvents'])
