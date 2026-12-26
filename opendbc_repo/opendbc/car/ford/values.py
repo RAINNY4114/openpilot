@@ -17,7 +17,9 @@ class CarControllerParams:
   LKA_STEP = 3          # Lane_Assist_Data1, 33Hz
   ACC_CONTROL_STEP = 2  # ACCDATA, 50Hz
   LKAS_UI_STEP = 100    # IPMA_Data, 1Hz
-  ACC_UI_STEP = 20      # ACCDATA_3, 5Hz
+  ACC_UI_STEP = 20      # ACCDATA_3, 5Hz (also paces the TJA toggle button press)
+  ACC_UI_FAST_STEP = 2  # ACCDATA_3, 50Hz: keeps our copy the freshest on the bus so the
+                        # IPMA's stale "FCW unavailable" frame is overwritten within 20ms
   BUTTONS_STEP = 5      # Steering_Data_FD1, 10Hz, but send twice as fast
 
   STEER_DRIVER_ALLOWANCE = 1.0  # Driver intervention threshold, Nm
@@ -32,8 +34,29 @@ class CarControllerParams:
 
   ACCEL_MAX = 2.0               # m/s^2 max acceleration
   ACCEL_MIN = -3.5              # m/s^2 max deceleration
+  # [FORD_LONG_ACCEL_CAP_20261224] Positive acceleration request cap from the 2026-12-24
+  # log analysis (routes 24/26): 10AT kickdown / high RPM (>2400 rpm) bursts at 78-82 km/h
+  # were triggered by openpilot accel requests of 1.0-2.0 m/s^2, while 40-60 km/h high RPM
+  # was low-gear hold with accelCmd 0.2-0.5 and is unaffected by a cap.
+  #   <=60 km/h: 2.0 (unchanged), 60-78 km/h ramp to 1.2, 80-100+ km/h: 1.0.
+  # Overridable via FordLongAccelCapMid / FordLongAccelCapHigh (FordLongAccelCapEnable).
+  ACCEL_CAP_BP_KPH = (0., 60., 78., 80., 100., 200.)
+  ACCEL_CAP_VALS = (2.0, 2.0, 1.2, 1.0, 1.0, 1.0)
   MIN_GAS = -0.5
   INACTIVE_GAS = -5.0
+
+  # [APA port] Active Park Assist angle / rate tables, ported verbatim from
+  # RAINNY4114/opendbc-sunnypilot branch `apa` (values from phoenixpilot 0.8.0).
+  #   APA_ANGLE_MAX_*   : speed-scheduled max steering wheel angle (deg)
+  #   APA_ANGLE_DELTA_* : allowed angle change per 20 ms frame (deg)
+  #       V  = windup   (same sign, |target| growing)
+  #       VU = unwind   (returning to centre / reversing)
+  APA_ANGLE_MAX_BP = [0., 11., 36.]
+  APA_ANGLE_MAX_V = [410., 25., 15.]
+  APA_ANGLE_DELTA_BP = [0., 5., 15.]
+  APA_ANGLE_DELTA_V = [5., .8, .15]     # windup
+  APA_ANGLE_DELTA_VU = [5., 3.5, 0.4]   # unwind
+  APA_STEER_STEP = 2                     # 50Hz
 
   def __init__(self, CP):
     pass
@@ -42,6 +65,7 @@ class CarControllerParams:
 class FordSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   CANFD = 2
+  APA = 4  # [APA port] allow ParkAid_Data TX on the main bus (ford.h FORD_APA_TX_MSGS)
 
 
 class FordFlags(IntFlag):
@@ -50,11 +74,20 @@ class FordFlags(IntFlag):
 
   # Static flags
   CANFD = 1
+  # [APA port] Active Park Assist: angle-based steering via ParkAid_Data.
+  # NOTE: upstream `apa` uses 2, which collides with HAS_BSM on this fork -> 4.
+  APA = 4
 
 
 class RADAR:
   DELPHI_ESR = 'ford_fusion_2018_adas'
   DELPHI_MRR = 'FORD_CADS'
+
+  # Smartmicro MR76 auxiliary radar.
+  #
+  # This is NOT a DBC filename.
+  # RadarInterface handles MR76 directly from raw CAN frames.
+  MR76 = 'MR76'
 
 
 class Footnote(Enum):
@@ -83,7 +116,7 @@ class FordCarDocs(CarDocs):
 
 
 @dataclass
-class FordPlatformConfig(PlatformConfig[FordCarDocs]):
+class FordPlatformConfig(PlatformConfig):
   dbc_dict: DbcDict = field(default_factory=lambda: {
     Bus.pt: 'ford_lincoln_base_pt',
     Bus.radar: RADAR.DELPHI_MRR,
@@ -144,6 +177,10 @@ class CAR(Platforms):
       FordCarDocs("Ford Explorer 2020-24", hybrid=True),  # Hybrid: Limited and Platinum only
       FordCarDocs("Lincoln Aviator 2020-24", "Co-Pilot360 Plus", plug_in_hybrid=True),  # Hybrid: Grand Touring only
     ],
+    CarSpecs(wheelbase=3.025, steerRatio=16.8),
+  )
+  LINCOLN_NAUTILUS = FordPlatformConfig(
+    [FordCarDocs("Lincoln Nautilus 2018-21", "Adaptive Cruise Control with Lane Centering")],
     CarSpecs(wheelbase=3.025, steerRatio=16.8),
   )
   FORD_EXPEDITION_MK4 = FordCANFDPlatformConfig(
